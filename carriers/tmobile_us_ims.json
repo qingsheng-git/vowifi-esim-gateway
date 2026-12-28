@@ -1,0 +1,88 @@
+[
+  {
+    "mcc": "310",
+    "mnc": "260",
+    "epdg": "epdg.epc.mnc260.mcc310.pub.3gppnetwork.org",
+    "dhGroups": [14],
+    "ikeEncryptionKeyLens": [128, 256],
+    "ikeIntegrity": [5, 12, 2],
+    "ikePRF": [2, 4, 5],
+    "childEncryptionKeyLens": [128, 256, 192],
+    "childIntegrity": [5, 12, 2],
+    "enableChildSAMultipleProposals": false,
+    "natKeepaliveInterval": "20s",
+    "livenessTimeout": "90s",
+    "imsTransport": "tcp",
+    "imsPhoneContextDomain": "msg.pc.t-mobile.com",
+    "imsAccessNetworkInfo": "IEEE-802.11;country=US",
+    "imsRegisterExpires": "3600s",
+    "imsIPSecIntegrityAlgorithms": [
+      "hmac-sha-1-96",
+      "hmac-md5-96"
+    ],
+    "imsIPSecEncryptionAlgorithms": [
+      "null",
+      "aes-cbc"
+    ],
+    "imsIPSecModes": [
+      "trans"
+    ],
+    "enableSMSDeliveryReports": false,
+    "imsVoice": {
+      "rtpProfile": "RTP/AVP",
+      "ptime": "20ms",
+      "maxptime": "240ms",
+      "qosPreconditionsSupported": false,
+      "reliableProvisionalSupported": true,
+      "sessionTimer": true,
+      "sessionExpires": "1800s",
+      "minimumSessionExpires": "90s",
+      "audioASBandwidthKbps": 88,
+      "rtpInactivityTimeout": "30s",
+      "rtcpInactivityTimeout": "45s"
+    }
+  },
+  {
+    "mcc": "310",
+    "mnc": "240",
+    "epdg": "epdg.epc.mnc260.mcc310.pub.3gppnetwork.org",
+    "dhGroups": [14],
+    "ikeEncryptionKeyLens": [128, 256],
+    "ikeIntegrity": [5, 12, 2],
+    "ikePRF": [2, 4, 5],
+    "childEncryptionKeyLens": [128, 256, 192],
+    "childIntegrity": [5, 12, 2],
+    "enableChildSAMultipleProposals": false,
+    "natKeepaliveInterval": "20s",
+    "livenessTimeout": "90s",
+    "imsTransport": "tcp",
+    "imsPhoneContextDomain": "msg.pc.t-mobile.com",
+    "imsAccessNetworkInfo": "IEEE-802.11;country=US",
+    "imsRegisterExpires": "3600s",
+    "imsIPSecIntegrityAlgorithms": [
+      "hmac-sha-1-96",
+      "hmac-md5-96"
+    ],
+    "imsIPSecEncryptionAlgorithms": [
+      "null",
+      "aes-cbc"
+    ],
+    "imsIPSecModes": [
+      "trans"
+    ],
+    "enableSMSDeliveryReports": false,
+    "imsVoice": {
+      "rtpProfile": "RTP/AVP",
+      "ptime": "20ms",
+      "maxptime": "240ms",
+      "qosPreconditionsSupported": false,
+      "reliableProvisionalSupported": true,
+      "sessionTimer": true,
+      "sessionExpires": "1800s",
+      "minimumSessionExpires": "90s",
+      "audioASBandwidthKbps": 88,
+      "rtpInactivityTimeout": "30s",
+      "rtcpInactivityTimeout": "45s"
+    }
+  }
+]

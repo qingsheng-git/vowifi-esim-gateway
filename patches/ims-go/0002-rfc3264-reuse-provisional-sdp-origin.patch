@@ -1,0 +1,334 @@
+diff --git a/ims/voice/call.go b/ims/voice/call.go
+index 3edad23..0cc0807 100644
+--- a/ims/voice/call.go
++++ b/ims/voice/call.go
+@@ -42,6 +42,28 @@ func cloneAudioFormat(format AudioFormat) AudioFormat {
+ 	return format
+ }
+ 
++func sdpAnswerUnchanged(prev, next NegotiatedMedia) bool {
++	if prev.Codec != next.Codec ||
++		prev.PayloadType != next.PayloadType ||
++		prev.ClockRate != next.ClockRate ||
++		prev.Channels != next.Channels ||
++		prev.OctetAlign != next.OctetAlign ||
++		prev.ModeSet != next.ModeSet ||
++		prev.FMTP != next.FMTP ||
++		prev.PTime != next.PTime ||
++		prev.Direction != next.Direction ||
++		prev.RTCPMux != next.RTCPMux {
++		return false
++	}
++	if (prev.DTMF == nil) != (next.DTMF == nil) {
++		return false
++	}
++	if prev.DTMF != nil && (prev.DTMF.PayloadType != next.DTMF.PayloadType || prev.DTMF.ClockRate != next.DTMF.ClockRate) {
++		return false
++	}
++	return true
++}
++
+ func (c *Call) Answer(ctx context.Context, offer MediaOffer) error {
+ 	c.mu.Lock()
+ 	if c.direction == CallDirectionIncoming && !c.incomingAlerted {
+@@ -70,6 +92,9 @@ func (c *Call) Answer(ctx context.Context, offer MediaOffer) error {
+ 	localPort := c.localPort
+ 	prackAnsweredOffer := c.prackAnsweredOffer
+ 	provisionalAnswer := c.provisionalAnswer
++	unreliableProvisionalAnswer := c.unreliableProvisionalAnswer
++	previousLocalSDP := append([]byte(nil), c.localSDP...)
++	previousMedia := cloneNegotiatedMedia(c.media)
+ 	c.mu.Unlock()
+ 	cfg := c.sdpConfig()
+ 
+@@ -86,6 +111,13 @@ func (c *Call) Answer(ctx context.Context, offer MediaOffer) error {
+ 		answer, media, err = buildSDPOffer(cfg, c.endpoint.localIP(), localPort, offer)
+ 	} else {
+ 		answer, media, err = buildSDPAnswer(cfg, c.endpoint.localIP(), localPort, remoteOffer, offer)
++		// RFC 3264 / RFC 6337 section 3.1.1: if an unreliable 183 already carried
++		// the SDP answer, 200 OK must reuse the exact same SDP (including o= line)
++		// rather than generating a new session ID when media parameters are unchanged.
++		if err == nil && unreliableProvisionalAnswer && len(previousLocalSDP) != 0 && sdpAnswerUnchanged(previousMedia, media) {
++			answer = previousLocalSDP
++			media = previousMedia
++		}
+ 	}
+ 	if err != nil {
+ 		return err
+diff --git a/ims/voice/incoming.go b/ims/voice/incoming.go
+index 44802b1..18dc103 100644
+--- a/ims/voice/incoming.go
++++ b/ims/voice/incoming.go
+@@ -196,6 +196,11 @@ func (s *Endpoint) handleIncomingInvite(ctx context.Context, req session.Request
+ 			if reliableProgress {
+ 				return nil
+ 			}
++			if len(answerBody) != 0 {
++				call.mu.Lock()
++				call.unreliableProvisionalAnswer = true
++				call.mu.Unlock()
++			}
+ 		}
+ 		if !s.startBackgroundTask(func(done <-chan struct{}) {
+ 			call.completeIncomingInitial(done, &req)
+diff --git a/ims/voice/reliable_test.go b/ims/voice/reliable_test.go
+index 092f6f2..0122c6a 100644
+--- a/ims/voice/reliable_test.go
++++ b/ims/voice/reliable_test.go
+@@ -593,3 +593,236 @@ func reliableResponseWithoutToTagForTest(rseq string) sip.Message {
+ 	msg.Headers.Add("RSeq", rseq)
+ 	return msg
+ }
++
++func TestUnreliableProvisionalSDPAnswerReusesOriginIn200OK(t *testing.T) {
++	transport := newVoiceStubTransport()
++	sess, err := session.Open(session.Config{}, transport)
++	if err != nil {
++		t.Fatalf("Open() error = %v", err)
++	}
++	reg, err := newTestRegistrar(registration.Config{
++		Logger:          testLogger(),
++		PrivateIdentity: "001010123456789@ims.mnc001.mcc001.3gppnetwork.org",
++		PublicIdentity:  "sip:001010123456789@ims.mnc001.mcc001.3gppnetwork.org",
++		HomeDomain:      "ims.mnc001.mcc001.3gppnetwork.org",
++		UserAgent:       "test-agent",
++	}, sess, voiceStubCard{})
++	if err != nil {
++		t.Fatalf("registration.New() error = %v", err)
++	}
++	incoming := make(chan IncomingCall, 1)
++	media := &voiceMediaTransport{}
++	svc, err := New(Config{
++		Logger:              testLogger(),
++		ReliableProvisional: false,
++		PrepareMedia: func(ctx context.Context, cfg MediaConfig) (MediaTransport, error) {
++			media.local = &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: cfg.LocalPort}
++			media.onPacket = cfg.OnPacket
++			return media, nil
++		},
++		OnIncomingCall: func(event IncomingCall) { incoming <- event },
++	}, sess, reg)
++	if err != nil {
++		t.Fatalf("New() error = %v", err)
++	}
++
++	ctx, cancel := context.WithCancel(t.Context())
++	defer cancel()
++	runErr := make(chan error, 1)
++	go func() { runErr <- sess.Run(ctx) }()
++	if err := sess.WaitStarted(ctx); err != nil {
++		t.Fatalf("WaitStarted() error = %v", err)
++	}
++	defer func() {
++		cancel()
++		closeEndpointAndStackAfterTest(t, svc, sess)
++		<-runErr
++	}()
++
++	invite := sip.NewRequest("INVITE", "sip:local@127.0.0.1:5060")
++	invite.Headers.Add("Via", "SIP/2.0/UDP 127.0.0.1:5090;branch=z9hG4bKunrel183")
++	invite.Headers.Add("Max-Forwards", "70")
++	invite.Headers.Add("From", "<sip:caller@example.com>;tag=caller-unrel")
++	invite.Headers.Add("To", "<sip:local@example.com>")
++	invite.Headers.Add("Call-ID", "call-unrel-183-origin")
++	invite.Headers.Add("CSeq", "1 INVITE")
++	invite.Headers.Add("Contact", "<sip:caller@127.0.0.1:5090>")
++	invite.Headers.Add("Content-Type", "application/sdp")
++	invite.Body = []byte(
++		"v=0\r\n" +
++			"o=caller 1 1 IN IP4 127.0.0.1\r\n" +
++			"s=-\r\n" +
++			"c=IN IP4 127.0.0.1\r\n" +
++			"t=0 0\r\n" +
++			"m=audio 40000 RTP/AVP 0 101\r\n" +
++			"a=rtpmap:0 PCMU/8000\r\n" +
++			"a=rtpmap:101 telephone-event/8000\r\n" +
++			"a=fmtp:101 0-15\r\n" +
++			"a=ptime:20\r\n" +
++			"a=sendrecv\r\n",
++	)
++	transport.queue(invite)
++
++	var event IncomingCall
++	select {
++	case event = <-incoming:
++	case <-time.After(time.Second):
++		t.Fatal("incoming call was not reported")
++	}
++	if !waitForCallTest(func() bool {
++		return len(transport.messagesByStatus(sipStatusSessionProgress, "INVITE")) == 1
++	}) {
++		t.Fatal("expected 183 Session Progress")
++	}
++	progress := transport.messagesByStatus(sipStatusSessionProgress, "INVITE")[0]
++	if len(progress.Body) == 0 {
++		t.Fatal("183 Session Progress body is empty")
++	}
++
++	// Sleep briefly so time.Now().UnixNano() would differ if buildSDPAnswer were regenerated.
++	time.Sleep(5 * time.Millisecond)
++	if err := event.Call.Answer(ctx, MediaOffer{Codecs: []AudioCodec{CodecAMRWB, CodecAMR, CodecPCMU}}); err != nil {
++		t.Fatalf("Answer() error = %v", err)
++	}
++	if !waitForCallTest(func() bool {
++		return len(transport.messagesByStatus(sipStatusOK, "INVITE")) == 1
++	}) {
++		t.Fatal("expected 200 OK for INVITE")
++	}
++	okResp := transport.messagesByStatus(sipStatusOK, "INVITE")[0]
++	if string(okResp.Body) != string(progress.Body) {
++		t.Fatalf("200 OK SDP differed from unreliable 183 SDP:\n183:\n%s\n200:\n%s", string(progress.Body), string(okResp.Body))
++	}
++}
++
++func TestReliableProvisionalWithSessionTimerAnswersCleanly(t *testing.T) {
++	transport := newVoiceStubTransport()
++	sess, err := session.Open(session.Config{}, transport)
++	if err != nil {
++		t.Fatalf("Open() error = %v", err)
++	}
++	reg, err := newTestRegistrar(registration.Config{
++		Logger:          testLogger(),
++		PrivateIdentity: "001010123456789@ims.mnc001.mcc001.3gppnetwork.org",
++		PublicIdentity:  "sip:001010123456789@ims.mnc001.mcc001.3gppnetwork.org",
++		HomeDomain:      "ims.mnc001.mcc001.3gppnetwork.org",
++		UserAgent:       "test-agent",
++	}, sess, voiceStubCard{})
++	if err != nil {
++		t.Fatalf("registration.New() error = %v", err)
++	}
++	incoming := make(chan IncomingCall, 1)
++	media := &voiceMediaTransport{}
++	svc, err := New(Config{
++		Logger:              testLogger(),
++		ReliableProvisional: true,
++		SessionTimer:        true,
++		SessionExpires:      1800 * time.Second,
++		MinSessionExpires:   90 * time.Second,
++		PrepareMedia: func(ctx context.Context, cfg MediaConfig) (MediaTransport, error) {
++			media.local = &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: cfg.LocalPort}
++			media.onPacket = cfg.OnPacket
++			return media, nil
++		},
++		OnIncomingCall: func(event IncomingCall) { incoming <- event },
++	}, sess, reg)
++	if err != nil {
++		t.Fatalf("New() error = %v", err)
++	}
++
++	ctx, cancel := context.WithCancel(t.Context())
++	defer cancel()
++	runErr := make(chan error, 1)
++	go func() { runErr <- sess.Run(ctx) }()
++	if err := sess.WaitStarted(ctx); err != nil {
++		t.Fatalf("WaitStarted() error = %v", err)
++	}
++	defer func() {
++		cancel()
++		closeEndpointAndStackAfterTest(t, svc, sess)
++		<-runErr
++	}()
++
++	// Matches T-Mobile US Mavenir incoming INVITE headers.
++	invite := sip.NewRequest("INVITE", "sip:local@127.0.0.1:5060")
++	invite.Headers.Add("Via", "SIP/2.0/UDP 127.0.0.1:5090;branch=z9hG4bKmav1")
++	invite.Headers.Add("Max-Forwards", "68")
++	invite.Headers.Add("From", "<sip:anonymous@192.0.2.10:5060;user=phone>;tag=mav-tag")
++	invite.Headers.Add("To", "<sip:+15550100100@msg.pc.t-mobile.com:5060>")
++	invite.Headers.Add("Call-ID", "call-mavenir-100rel-timer")
++	invite.Headers.Add("CSeq", "1 INVITE")
++	invite.Headers.Add("Contact", "<sip:sgc_c@127.0.0.1:5090>")
++	invite.Headers.Add("Supported", "100rel")
++	invite.Headers.Add("Session-Expires", "10805")
++	invite.Headers.Add("Min-SE", "900")
++	invite.Headers.Add("Content-Type", "application/sdp")
++	invite.Body = []byte(
++		"v=0\r\n" +
++			"o=ccs 30011274802896 430389593 IN IP4 127.0.0.1\r\n" +
++			"s=SIP Call\r\n" +
++			"c=IN IP4 127.0.0.1\r\n" +
++			"t=0 0\r\n" +
++			"m=audio 61874 RTP/AVP 0 101\r\n" +
++			"a=rtpmap:0 PCMU/8000\r\n" +
++			"a=rtpmap:101 telephone-event/8000\r\n" +
++			"a=fmtp:101 0-15\r\n" +
++			"a=ptime:20\r\n" +
++			"a=sendrecv\r\n",
++	)
++	transport.queue(invite)
++
++	if !waitForCallTest(func() bool {
++		return len(transport.messagesByStatus(sipStatusSessionProgress, "INVITE")) == 1
++	}) {
++		t.Fatal("expected reliable 183 Session Progress")
++	}
++	progress := transport.messagesByStatus(sipStatusSessionProgress, "INVITE")[0]
++	if !tokenHeaderContains(progress, "Require", "100rel") || progress.Header("RSeq") == "" {
++		t.Fatalf("183 missing Require: 100rel or RSeq: %+v", progress.Headers)
++	}
++	if len(progress.Body) == 0 {
++		t.Fatal("183 missing SDP answer")
++	}
++
++	// Peer sends PRACK acknowledging 183 SDP answer.
++	transport.queue(prackForReliableProvisional(invite, progress))
++	var event IncomingCall
++	select {
++	case event = <-incoming:
++	case <-time.After(time.Second):
++		t.Fatal("incoming call was not alerted after 183 PRACK")
++	}
++	if !waitForCallTest(func() bool {
++		return len(transport.messagesByStatus(sipStatusRinging, "INVITE")) == 1
++	}) {
++		t.Fatal("expected reliable 180 Ringing after 183 PRACK")
++	}
++	ringing := transport.messagesByStatus(sipStatusRinging, "INVITE")[0]
++	prack180 := prackForReliableProvisional(invite, ringing)
++	prack180.Headers.Set("CSeq", "3 PRACK")
++	transport.queue(prack180)
++	if !waitForCallTest(func() bool {
++		return len(transport.messagesByStatus(sipStatusOK, "PRACK")) == 2
++	}) {
++		t.Fatalf("200 PRACK count = %d, want 2", len(transport.messagesByStatus(sipStatusOK, "PRACK")))
++	}
++
++	if err := event.Call.Answer(ctx, MediaOffer{Codecs: []AudioCodec{CodecAMRWB, CodecAMR, CodecPCMU}}); err != nil {
++		t.Fatalf("Answer() error = %v", err)
++	}
++	if !waitForCallTest(func() bool {
++		return len(transport.messagesByStatus(sipStatusOK, "INVITE")) == 1
++	}) {
++		t.Fatal("expected 200 OK for INVITE")
++	}
++	okResp := transport.messagesByStatus(sipStatusOK, "INVITE")[0]
++	if len(okResp.Body) != 0 {
++		t.Fatalf("200 OK unexpectedly carried SDP body after reliable 183 answer: %s", string(okResp.Body))
++	}
++	if got := okResp.Header("Session-Expires"); got != "10805;refresher=uas" {
++		t.Fatalf("200 OK Session-Expires = %q, want %q", got, "10805;refresher=uas")
++	}
++	if tokenHeaderContains(okResp, "Require", "timer") {
++		t.Fatalf("200 OK must not Require: timer when UAC omitted Supported: timer")
++	}
++}
+diff --git a/ims/voice/types.go b/ims/voice/types.go
+index 6d59b16..4a6d26e 100644
+--- a/ims/voice/types.go
++++ b/ims/voice/types.go
+@@ -190,10 +190,11 @@ type Call struct {
+ 	pendingReliable       reliableProvisional
+ 	reliableResponse      sip.Message
+ 	provisionalReady      chan struct{}
+-	delayedOffer          bool
+-	prackAnsweredOffer    bool
+-	provisionalAnswer     bool
+-	provisionalCompleting bool
++	delayedOffer                bool
++	prackAnsweredOffer          bool
++	provisionalAnswer           bool
++	unreliableProvisionalAnswer bool
++	provisionalCompleting       bool
+ 	mediaActivity         chan MediaPacket
+ 	mediaWatchStop        chan struct{}
+ 	sessionTimer          sessionTimerState

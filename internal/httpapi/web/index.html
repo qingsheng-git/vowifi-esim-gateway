@@ -1,0 +1,390 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#0f172a" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#f8fafc" media="(prefers-color-scheme: light)">
+  <title>Tello eSIM 网关控制台</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <!-- Boot / Loading Splash -->
+  <div id="boot-view" class="boot-view" aria-live="polite">
+    <div class="boot-spinner" aria-hidden="true"></div>
+    <p class="boot-text">正在连接 Tello eSIM 网关...</p>
+  </div>
+
+  <!-- Login View -->
+  <main id="login-view" class="login-view hidden" aria-labelledby="login-title">
+    <div class="login-card">
+      <div class="login-header">
+        <div class="brand-badge brand-badge-lg" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="5" y="2" width="14" height="20" rx="2.5"></rect>
+            <path d="M9 6h6"></path>
+            <rect x="8.5" y="10" width="7" height="6" rx="1"></rect>
+            <path d="M12 10v6"></path>
+            <path d="M8.5 13h7"></path>
+          </svg>
+        </div>
+        <h1 id="login-title" class="login-title">Tello eSIM 网关控制台</h1>
+        <p class="login-subtitle">局域网本地管理界面 · 请输入访问令牌</p>
+      </div>
+
+      <form id="login-form" class="login-form" autocomplete="on" novalidate>
+        <div class="form-group">
+          <label for="login-token" class="form-label">访问令牌 (Access Token)</label>
+          <div class="input-with-action">
+            <input
+              id="login-token"
+              name="token"
+              type="password"
+              class="text-input"
+              placeholder="请输入 http_api.token"
+              autocomplete="current-password"
+              spellcheck="false"
+              autocapitalize="off"
+              autocorrect="off"
+              required
+            >
+            <button
+              type="button"
+              id="toggle-token-visibility"
+              class="icon-btn input-action-btn"
+              aria-label="显示或隐藏令牌"
+              title="显示或隐藏令牌"
+            >
+              <svg id="eye-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path>
+                <circle cx="12" cy="12" r="3"></circle>
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <div id="login-error" class="inline-alert inline-alert-error hidden" role="alert"></div>
+
+        <button type="submit" id="login-submit" class="btn btn-primary btn-full">
+          <span class="btn-spinner hidden" aria-hidden="true"></span>
+          <span class="btn-label">登录控制台</span>
+        </button>
+      </form>
+    </div>
+  </main>
+
+  <!-- Main App View -->
+  <div id="app-view" class="app-view hidden">
+    <!-- Top Header -->
+    <header class="top-header">
+      <div class="top-header-inner">
+        <div class="header-brand">
+          <div class="brand-badge" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="5" y="2" width="14" height="20" rx="2.5"></rect>
+              <path d="M9 6h6"></path>
+              <rect x="8.5" y="10" width="7" height="6" rx="1"></rect>
+              <path d="M12 10v6"></path>
+              <path d="M8.5 13h7"></path>
+            </svg>
+          </div>
+          <div class="header-title-wrap">
+            <h1 class="header-title">Tello eSIM 网关控制台</h1>
+            <span id="status-pill" class="status-pill status-pill-muted">
+              <span class="status-dot" aria-hidden="true"></span>
+              <span id="status-pill-text">加载中...</span>
+            </span>
+          </div>
+        </div>
+
+        <div class="header-actions">
+          <span id="status-updated-at" class="header-timestamp" title="最近状态更新时间"></span>
+          <button type="button" id="refresh-status-btn" class="btn btn-ghost btn-sm" title="立即刷新网关状态">
+            <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12a9 9 0 1 1-2.64-6.36"></path>
+              <polyline points="21 3 21 9 15 9"></polyline>
+            </svg>
+            <span class="hide-xs">刷新状态</span>
+          </button>
+          <button type="button" id="theme-toggle-btn" class="btn btn-ghost btn-sm" title="切换明暗主题">
+            <span id="theme-toggle-label">自动主题</span>
+          </button>
+          <button type="button" id="logout-btn" class="btn btn-ghost btn-sm btn-danger-ghost hidden" title="退出登录">
+            退出
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <div class="app-container">
+      <!-- Active Fault Alert Banner -->
+      <section id="alert-banner" class="alert-banner hidden" role="alert" aria-live="assertive">
+        <div class="alert-banner-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"></path>
+            <line x1="12" y1="9" x2="12" y2="13"></line>
+            <line x1="12" y1="17" x2="12.01" y2="17"></line>
+          </svg>
+        </div>
+        <div class="alert-banner-body">
+          <div class="alert-banner-title" id="alert-banner-title">网关告警</div>
+          <div class="alert-banner-detail" id="alert-banner-detail"></div>
+          <div class="alert-banner-meta" id="alert-banner-meta"></div>
+        </div>
+      </section>
+
+      <!-- Compact Status Summary Cards -->
+      <section class="status-grid" aria-label="网关实时状态">
+        <article class="status-card">
+          <div class="status-card-head">
+            <span class="status-card-label">Tello 号码</span>
+            <button type="button" id="copy-msisdn-btn" class="mini-link-btn hidden" title="复制本机号码">复制</button>
+          </div>
+          <div id="card-msisdn" class="status-card-value mono">--</div>
+          <div id="card-ims-meta" class="status-card-sub">等待状态...</div>
+        </article>
+
+        <article class="status-card">
+          <div class="status-card-head">
+            <span class="status-card-label">读卡器 &amp; VoWiFi 隧道</span>
+          </div>
+          <div id="card-reader" class="status-card-value text-ellipsis">--</div>
+          <div id="card-tunnel" class="status-card-sub mono text-ellipsis">隧道 IP: --</div>
+        </article>
+
+        <article class="status-card" id="card-voice-wrap">
+          <div class="status-card-head">
+            <span class="status-card-label">AI 语音代接</span>
+            <span id="card-voice-badge" class="pill pill-muted">--</span>
+          </div>
+          <div id="card-voice-main" class="status-card-value">--</div>
+          <div id="card-voice-sub" class="status-card-sub">空闲待机</div>
+        </article>
+
+        <article class="status-card" id="card-alert-wrap">
+          <div class="status-card-head">
+            <span class="status-card-label">健康与告警</span>
+            <span id="card-alert-badge" class="pill pill-muted">--</span>
+          </div>
+          <div id="card-alert-main" class="status-card-value">--</div>
+          <div id="card-alert-sub" class="status-card-sub text-ellipsis">暂无异常</div>
+        </article>
+      </section>
+
+      <!-- Main Navigation Tabs -->
+      <nav class="tab-nav" role="tablist" aria-label="功能导航">
+        <button type="button" class="tab-btn active" role="tab" id="tab-btn-sms" data-tab="sms" aria-selected="true" aria-controls="panel-sms">
+          <svg class="tab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
+          </svg>
+          <span>短信收发</span>
+        </button>
+        <button type="button" class="tab-btn" role="tab" id="tab-btn-logs" data-tab="logs" aria-selected="false" aria-controls="panel-logs">
+          <svg class="tab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="4 17 10 11 4 5"></polyline>
+            <line x1="12" y1="19" x2="20" y2="19"></line>
+          </svg>
+          <span>实时日志</span>
+        </button>
+        <button type="button" class="tab-btn" role="tab" id="tab-btn-calls" data-tab="calls" aria-selected="false" aria-controls="panel-calls">
+          <svg class="tab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z"></path>
+          </svg>
+          <span>通话与录音</span>
+        </button>
+      </nav>
+
+      <!-- TAB 1: SMS -->
+      <section id="panel-sms" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-sms">
+        <div class="sms-layout">
+          <!-- Compose Card -->
+          <div class="card compose-card" id="sms-compose-card">
+            <div class="card-header">
+              <h2 class="card-title">发送短信</h2>
+              <span class="card-hint">Cmd/Ctrl + Enter 发送</span>
+            </div>
+            <form id="sms-form" class="sms-form" novalidate>
+              <div class="form-group">
+                <label for="sms-to" class="form-label">收件人号码</label>
+                <input
+                  id="sms-to"
+                  type="tel"
+                  inputmode="tel"
+                  class="text-input mono"
+                  placeholder="例如 +14155550199"
+                  autocomplete="off"
+                  required
+                >
+                <div id="recent-contacts-wrap" class="chips-wrap hidden" aria-label="最近联系人快捷选择">
+                  <span class="chips-label">最近联系人:</span>
+                  <div id="recent-contacts-list" class="chips-list"></div>
+                </div>
+              </div>
+
+              <div class="form-group">
+                <div class="form-label-row">
+                  <label for="sms-text" class="form-label">短信内容</label>
+                  <span id="sms-counter" class="counter-text mono">GSM-7 · 0 字符 · 0 条</span>
+                </div>
+                <textarea
+                  id="sms-text"
+                  class="textarea-input"
+                  rows="4"
+                  placeholder="输入短信正文..."
+                  required
+                ></textarea>
+              </div>
+
+              <div id="sms-form-error" class="inline-alert inline-alert-error hidden" role="alert"></div>
+
+              <div class="form-actions">
+                <button type="submit" id="sms-send-btn" class="btn btn-primary btn-full">
+                  <span class="btn-spinner hidden" aria-hidden="true"></span>
+                  <span class="btn-label">发送短信</span>
+                </button>
+              </div>
+            </form>
+          </div>
+
+          <!-- History Card -->
+          <div class="card sms-history-card">
+            <div class="toolbar">
+              <div class="toolbar-group">
+                <div class="segmented" role="group" aria-label="短信方向筛选">
+                  <button type="button" class="seg-btn active" data-sms-dir="all">全部</button>
+                  <button type="button" class="seg-btn" data-sms-dir="in">收到</button>
+                  <button type="button" class="seg-btn" data-sms-dir="out">发出</button>
+                </div>
+                <span id="sms-count-badge" class="count-badge">0 条</span>
+              </div>
+
+              <div class="toolbar-group toolbar-search-group">
+                <div class="search-box">
+                  <input
+                    id="sms-search"
+                    type="search"
+                    class="text-input search-input"
+                    placeholder="搜索号码或短信内容..."
+                    autocomplete="off"
+                  >
+                </div>
+                <button type="button" id="sms-refresh-btn" class="btn btn-secondary btn-sm">刷新</button>
+              </div>
+            </div>
+
+            <div id="sms-list" class="sms-list" aria-live="polite"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 2: LIVE LOGS -->
+      <section id="panel-logs" class="tab-panel hidden" role="tabpanel" aria-labelledby="tab-btn-logs">
+        <div class="card logs-card">
+          <div class="toolbar logs-toolbar">
+            <div class="toolbar-group">
+              <div class="segmented" role="group" aria-label="日志级别筛选">
+                <button type="button" class="seg-btn active" data-log-level="ALL">ALL</button>
+                <button type="button" class="seg-btn" data-log-level="INFO">INFO</button>
+                <button type="button" class="seg-btn" data-log-level="WARN">WARN</button>
+                <button type="button" class="seg-btn" data-log-level="ERROR">ERROR</button>
+              </div>
+
+              <select id="log-lines-select" class="select-input" aria-label="初始加载行数">
+                <option value="100">最近 100 行</option>
+                <option value="300" selected>最近 300 行</option>
+                <option value="500">最近 500 行</option>
+                <option value="1000">最近 1000 行</option>
+              </select>
+            </div>
+
+            <div class="toolbar-group toolbar-search-group">
+              <div class="search-box">
+                <input
+                  id="log-search"
+                  type="search"
+                  class="text-input search-input"
+                  placeholder="关键字过滤日志..."
+                  autocomplete="off"
+                >
+              </div>
+              <span id="sse-badge" class="sse-badge sse-disconnected">
+                <span class="status-dot" aria-hidden="true"></span>
+                <span id="sse-badge-text">未连接</span>
+              </span>
+            </div>
+
+            <div class="toolbar-group">
+              <button type="button" id="log-follow-btn" class="btn btn-secondary btn-sm">暂停跟随</button>
+              <button type="button" id="log-clear-btn" class="btn btn-ghost btn-sm">清屏</button>
+              <button type="button" id="log-refresh-btn" class="btn btn-secondary btn-sm">刷新</button>
+            </div>
+          </div>
+
+          <div class="terminal-wrap">
+            <div class="terminal-bar">
+              <span id="log-path-label" class="terminal-path mono">data/esim-smsd.log</span>
+              <span id="log-stats-label" class="terminal-stats mono">0 行</span>
+            </div>
+            <div id="log-viewport" class="terminal-viewport" role="log" aria-live="off" tabindex="0"></div>
+            <button type="button" id="log-scroll-bottom-btn" class="scroll-bottom-fab hidden">回到底部 ↓</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: CALLS & RECORDINGS -->
+      <section id="panel-calls" class="tab-panel hidden" role="tabpanel" aria-labelledby="tab-btn-calls">
+        <div class="card calls-card">
+          <div class="toolbar">
+            <div class="toolbar-group">
+              <h2 class="card-title">通话与录音记录</h2>
+              <span id="calls-count-badge" class="count-badge">0 通</span>
+            </div>
+            <div class="toolbar-group toolbar-search-group">
+              <div class="search-box">
+                <input
+                  id="calls-search"
+                  type="search"
+                  class="text-input search-input"
+                  placeholder="搜索来电号码或摘要..."
+                  autocomplete="off"
+                >
+              </div>
+              <button type="button" id="calls-refresh-btn" class="btn btn-secondary btn-sm">刷新</button>
+            </div>
+          </div>
+
+          <div id="calls-list" class="calls-list" aria-live="polite"></div>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <!-- Markdown Record Modal -->
+  <div id="md-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="md-modal-title">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h3 id="md-modal-title" class="modal-title">通话 Markdown 记录</h3>
+        <div class="modal-header-actions">
+          <button type="button" id="md-copy-btn" class="btn btn-secondary btn-sm">复制内容</button>
+          <a id="md-download-link" class="btn btn-ghost btn-sm" download>下载 .md</a>
+          <button type="button" id="md-close-btn" class="icon-btn" aria-label="关闭窗口">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <line x1="18" y1="6" x2="6" y2="18"></line>
+              <line x1="6" y1="6" x2="18" y2="18"></line>
+            </svg>
+          </button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <pre id="md-modal-content" class="md-pre mono"></pre>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Container -->
+  <div id="toast-container" class="toast-container" role="status" aria-live="polite"></div>
+
+  <script src="/app.js" defer></script>
+</body>
+</html>

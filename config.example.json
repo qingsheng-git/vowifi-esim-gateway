@@ -1,0 +1,55 @@
+{
+  "reader": "",
+  "imei": "YOUR_15_DIGIT_IMEI",
+  "epdg": "epdg.epc.mnc260.mcc310.pub.3gppnetwork.org",
+  "carrier_profiles_path": "carriers/tmobile_us_ims.json",
+  "user_agent": "iOS/27.3 (iPhone18,2)",
+  "access_network_info": "IEEE-802.11;country=US",
+  "storage_dir": "data",
+  "imsg": {
+    "enabled": true,
+    "bin": "/opt/homebrew/bin/imsg",
+    "to": "+8613800138000",
+    "service": "imessage"
+  },
+  "webhook": {
+    "enabled": false,
+    "url": "http://127.0.0.1:8123/api/webhook/tello_sms"
+  },
+  "http_api": {
+    "enabled": true,
+    "listen": "0.0.0.0:18081",
+    "token": "REPLACE_WITH_STRONG_RANDOM_TOKEN"
+  },
+  "alerts": {
+    "enabled": true,
+    "notify_on_startup": true,
+    "repeat_interval": "6h",
+    "disconnect_grace": "2m",
+    "reader_poll_interval": "15s"
+  },
+  "voice": {
+    "enabled": false,
+    "auto_answer": true,
+    "ring_delay": "5s",
+    "allowed_callers": [],
+    "max_call_duration": "3m",
+    "silence_hangup": "25s",
+    "vad_speech_rms": 380,
+    "vad_silence_ms": 650,
+    "record_dir": "data/calls",
+    "tts_cache_dir": "data/tts_cache",
+    "greeting": "你好，我是 AI 语音助理，主人现在不太方便接电话，请问哪位，有什么事我可以帮您转达吗？",
+    "closing_message": "好的，我先挂了，稍后帮您转达给主人，再见。",
+    "system_prompt": "你是「AI 语音助理」，正在帮主人代接电话。请用极简自然的口语回复：每次总共12到25个中文字（或1到2句简短英文），且开头先用6到10个字的短句并以逗号或句号结束，方便快速开口播报。不要使用Markdown、列表或特殊符号。重点问清来电人身份、事由、回电号码或验证码并承诺转达，遇到推销礼貌婉拒，绝不泄露隐私或答应转账付款。",
+    "deepseek_key_file": "/path/to/deepseek_key",
+    "deepseek_asr_url": "https://api.deepseek.com/v1/tools/asr",
+    "deepseek_chat_url": "https://api.deepseek.com/v1/chat/completions",
+    "deepseek_chat_model": "deepseek-flash",
+    "whisper_bin": "/opt/homebrew/bin/whisper-cli",
+    "whisper_model": "/path/to/ggml-medium-q5_0.bin",
+    "whisper_language": "auto",
+    "tts_url": "http://127.0.0.1:18766/tts",
+    "tts_fallback_say_voice": "Tingting"
+  }
+}

@@ -1,0 +1,22 @@
+# Private local configuration & secrets
+config.json
+config.local.json
+*.local.json
+*.key
+*deepseek_key*
+
+# Local dependency checkout & runtime data, logs, recordings & compiled binaries
+.deps/
+data/
+bin/
+/esim-smsd
+/esim-smsd.next
+*.log
+*.wav
+*.pcm
+*.jsonl
+
+# macOS & launchd user plists (keep *.plist.example)
+.DS_Store
+launchd/*.plist
+!launchd/*.plist.example

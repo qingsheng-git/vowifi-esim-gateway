@@ -1,0 +1,172 @@
+diff --git a/ims/registration/refresh.go b/ims/registration/refresh.go
+index 90e5887..35bbfb8 100644
+--- a/ims/registration/refresh.go
++++ b/ims/registration/refresh.go
+@@ -13,6 +13,9 @@ import (
+ 
+ func (s *Registrar) reauthenticateRefresh(ctx context.Context, challengeResp sip.Message, proposedFlow Flow) (retErr error) {
+ 	currentFlow := s.CurrentFlow()
++	if currentFlow.SecurityVerify != nil && len(challengeResp.HeadersByName("Security-Server")) == 0 {
++		return s.reauthenticateOverEstablishedSA(ctx, challengeResp, currentFlow, proposedFlow)
++	}
+ 	requiredMode := ""
+ 	if currentFlow.SecurityVerify != nil {
+ 		requiredMode = currentFlow.SecurityVerify.Mod
+@@ -331,3 +334,91 @@ func (s *Registrar) Maintain(ctx context.Context) error {
+ 		}
+ 	}
+ }
++
++// reauthenticateOverEstablishedSA answers a mid-session 401/407 re-challenge
++// that carries no Security-Server header (observed on T-Mobile US 310-260).
++// Per 3GPP TS 33.203, omitting Security-Server on re-REGISTER keeps the
++// established ipsec-3gpp SAs active and authenticates over them directly.
++func (s *Registrar) reauthenticateOverEstablishedSA(ctx context.Context, challengeResp sip.Message, currentFlow, proposedFlow Flow) error {
++	parsed, err := selectRegisterChallengeForResponse(challengeResp)
++	if err != nil {
++		return err
++	}
++	challenge := parsed.challenge
++	if challenge.Algorithm == security.AlgorithmAKAv2SHA256 {
++		return errors.New("applying Security-Server: AKAv2-SHA-256 over TLS is not supported by this SIP transport")
++	}
++	authorizationHeader := parsed.authorizationHeader
++
++	var auth *security.Authorization
++	var password string
++	resynchronized := false
++	for {
++		auth, _, _, password, err = s.calculateRegisterAuthorization(ctx, challenge, 1)
++		if err == nil {
++			break
++		}
++		resp, err := s.exchangeAKAFailure(ctx, challenge, authorizationHeader, currentFlow, err)
++		if err != nil {
++			return err
++		}
++		if resynchronized {
++			return errors.New("repeated AKA synchronization failure")
++		}
++		if len(resp.HeadersByName("Security-Server")) > 0 {
++			return s.reauthenticateRefresh(ctx, resp, proposedFlow)
++		}
++		parsed, err = selectRegisterChallengeForResponse(resp)
++		if err != nil {
++			return err
++		}
++		challenge = parsed.challenge
++		authorizationHeader = parsed.authorizationHeader
++		resynchronized = true
++	}
++
++	existingFlow := currentFlow.clone()
++	existingFlow.MessagePort = existingFlow.SecurityClient.PortS
++	req := s.buildRegisterForFlowWithAuthorizationHeader(auth, existingFlow.SecurityVerify, existingFlow, authorizationHeader)
++	resp, err := s.sess.Exchange(ctx, req)
++	if err != nil {
++		if registrationTimeoutRequiresInitial(err) {
++			return fmt.Errorf("completing established-SA re-authentication: %w", initialRegistrationRequiredAfterError(err))
++		}
++		return fmt.Errorf("completing established-SA re-authentication: %w", err)
++	}
++	if resp.StatusCode() != sipStatusOK {
++		if resp.StatusCode() == sipStatusUseProxy {
++			return pcscfReselectionRequiredError(resp)
++		}
++		if reregistrationInitialRequiredStatus(resp.StatusCode()) {
++			return initialRegistrationRequiredError(resp)
++		}
++		return fmt.Errorf("expected 200 after established-SA re-authentication, got %w", sip.NewResponseError(resp))
++	}
++	if err := s.verifyAuthenticationInfo(resp, auth); err != nil {
++		return err
++	}
++	singleRegistration, err := s.validateRegisterSuccessForFlow(resp, existingFlow)
++	if err != nil {
++		return err
++	}
++	s.registrationCommitMu.Lock()
++	if channelClosed(s.registrationMaintenanceStop) {
++		s.registrationCommitMu.Unlock()
++		return errRegistrationStopped
++	}
++	existingCK, existingIK := s.currentAuthKeys()
++	s.commitReauthentication(challenge, authorizationHeader, existingFlow, existingCK, existingIK, password)
++	s.applyRegisterCapability(singleRegistration)
++	s.applyRegisterSuccess(resp)
++	s.registrationCommitMu.Unlock()
++	s.logger.Info("IMS re-authentication completed over established security associations")
++	return nil
++}
++
++func (s *Registrar) currentAuthKeys() ([]byte, []byte) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	return append([]byte(nil), s.authCK...), append([]byte(nil), s.authIK...)
++}
+diff --git a/ims/registration/refresh_tmobile_test.go b/ims/registration/refresh_tmobile_test.go
+new file mode 100644
+index 0000000..7fde2e3
+--- /dev/null
++++ b/ims/registration/refresh_tmobile_test.go
+@@ -0,0 +1,60 @@
++package registration
++
++import (
++	"strings"
++	"sync/atomic"
++	"testing"
++
++	"github.com/damonto/ims-go/ims/sip"
++)
++
++func TestRefreshReauthenticatesWithoutSecurityServerHeader(t *testing.T) {
++	const reauthNonce = "AwMDAwMDAwMDAwMDAwMDAwQEBAMDAwMDAwMDAwMDAwM="
++
++	transport := newTCPTransport(5062, 5060)
++	svc := newTestService(t, Config{}, transport, stubCard{})
++	registerService(t, svc, transport)
++
++	establishedFlow := svc.CurrentFlow()
++	if establishedFlow.SecurityVerify == nil {
++		t.Fatal("expected established SecurityVerify after initial registration")
++	}
++
++	var step atomic.Int32
++	transport.onWrite = func(data []byte) {
++		req := mustParseMessage(t, data)
++		switch step.Add(1) {
++		case 1:
++			// Simulate T-Mobile US 401 re-challenge on mid-session re-REGISTER:
++			// WWW-Authenticate is present, Security-Server is intentionally omitted.
++			transport.queue(newResponse(req, 401, "Unauthorized",
++				sip.Header{
++					Name:  "WWW-Authenticate",
++					Value: `Digest realm="ims.mnc001.mcc001.3gppnetwork.org",nonce="` + reauthNonce + `",algorithm=AKAv1-MD5,qop="auth",opaque="tmo-reauth"`,
++				},
++			))
++		case 2:
++			if !strings.Contains(req.Header("Authorization"), `nonce="`+reauthNonce+`"`) {
++				t.Errorf("Authorization = %q, want reauth nonce %q", req.Header("Authorization"), reauthNonce)
++			}
++			if got := req.Header("Security-Verify"); got != establishedFlow.SecurityVerifyValue() {
++				t.Errorf("Security-Verify = %q, want preserved established SA %q", got, establishedFlow.SecurityVerifyValue())
++			}
++			transport.queue(newResponse(req, 200, "OK"))
++		default:
++			t.Errorf("unexpected extra REGISTER write #%d", step.Load())
++		}
++	}
++
++	if err := svc.Refresh(t.Context()); err != nil {
++		t.Fatalf("Refresh() over established SA without Security-Server failed: %v", err)
++	}
++	if step.Load() != 2 {
++		t.Fatalf("Refresh() REGISTER count = %d, want 2", step.Load())
++	}
++	afterFlow := svc.CurrentFlow()
++	if afterFlow.SecurityClient.PortS != establishedFlow.SecurityClient.PortS ||
++		afterFlow.SecurityClient.SPIS != establishedFlow.SecurityClient.SPIS {
++		t.Fatalf("established SecurityClient mutated: got %+v, want %+v", afterFlow.SecurityClient, establishedFlow.SecurityClient)
++	}
++}
