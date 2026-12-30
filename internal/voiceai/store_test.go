@@ -126,3 +126,84 @@ func TestSaveCallRecordAndFormatIMessage(t *testing.T) {
 		t.Errorf("expected capped turn notice in:\n%s", cappedMsg)
 	}
 }
+
+func TestForwardedAndFallbackCallFormatting(t *testing.T) {
+	dir := t.TempDir()
+	recDir := filepath.Join(dir, "calls")
+
+	fwdRec := CallRecord{
+		CallID:       "fwd-001",
+		From:         "+15550100101",
+		To:           "+15550100100",
+		Mode:         "forward",
+		ForwardedTo:  "+15550100199",
+		StartedAt:    "2026-12-28T15:00:00Z",
+		AnsweredAt:   "2026-12-28T15:00:04Z",
+		EndedAt:      "2026-12-28T15:01:04Z",
+		DurationSec:  60,
+		Answered:     true,
+		Codec:        "PCMU/AMR-WB",
+		HangupReason: "forwarded_hangup",
+	}
+	if err := SaveCallRecord(recDir, &fwdRec); err != nil {
+		t.Fatalf("SaveCallRecord(forward) failed: %v", err)
+	}
+
+	rawMD, err := os.ReadFile(fwdRec.TranscriptMD)
+	if err != nil {
+		t.Fatal(err)
+	}
+	md := string(rawMD)
+	for _, needle := range []string{"- **已转接至**: +15550100199", "- **接听状态**: 已人工转接", "PCMU/AMR-WB"} {
+		if !strings.Contains(md, needle) {
+			t.Errorf("forwarded markdown missing %q:\n%s", needle, md)
+		}
+	}
+	for _, forbidden := range []string{"已自动接听", "## 通话摘要", "（无摘要）", "## 对话记录", "（无有效对话）"} {
+		if strings.Contains(md, forbidden) {
+			t.Errorf("pure human-forwarded markdown should omit %q:\n%s", forbidden, md)
+		}
+	}
+
+	imsgFwd := FormatCallSummaryIMessage(fwdRec)
+	for _, needle := range []string{"Tello 来电转接", "🔀 已转接至: +15550100199", "接听状态: 已人工转接"} {
+		if !strings.Contains(imsgFwd, needle) {
+			t.Errorf("forwarded iMessage missing %q:\n%s", needle, imsgFwd)
+		}
+	}
+
+	// Fallback-to-AI record keeps summary & transcript sections and bolded status.
+	fallbackRec := CallRecord{
+		CallID:       "fb-002",
+		From:         "+15550100102",
+		To:           "+15550100100",
+		Mode:         "forward_then_ai",
+		ForwardedTo:  "+15550100199",
+		StartedAt:    "2026-12-28T16:00:00Z",
+		AnsweredAt:   "2026-12-28T16:00:16Z",
+		EndedAt:      "2026-12-28T16:00:50Z",
+		DurationSec:  34,
+		Answered:     true,
+		Codec:        "AMR-WB",
+		HangupReason: "remote_hangup",
+		Summary:      "快递来电已由 AI 代接。",
+	}
+	if err := SaveCallRecord(recDir, &fallbackRec); err != nil {
+		t.Fatalf("SaveCallRecord(fallback) failed: %v", err)
+	}
+
+	rawFBMD, err := os.ReadFile(fallbackRec.TranscriptMD)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fbMD := string(rawFBMD)
+	for _, needle := range []string{"- **接听状态**: 转接未接听，已由 AI 代接", "## 通话摘要", "快递来电已由 AI 代接。", "## 对话记录"} {
+		if !strings.Contains(fbMD, needle) {
+			t.Errorf("fallback markdown missing %q:\n%s", needle, fbMD)
+		}
+	}
+	imsgFB := FormatCallSummaryIMessage(fallbackRec)
+	if !strings.Contains(imsgFB, "接听状态: 转接未接听，已由 AI 代接") {
+		t.Errorf("fallback iMessage missing fallback status:\n%s", imsgFB)
+	}
+}

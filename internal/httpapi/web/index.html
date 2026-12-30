@@ -95,6 +95,9 @@
               <span class="status-dot" aria-hidden="true"></span>
               <span id="status-pill-text">加载中...</span>
             </span>
+            <span id="routing-mode-pill" class="status-pill status-pill-muted hidden" title="当前通话路由模式">
+              <span id="routing-mode-pill-text">--</span>
+            </span>
           </div>
         </div>
 
@@ -155,11 +158,11 @@
 
         <article class="status-card" id="card-voice-wrap">
           <div class="status-card-head">
-            <span class="status-card-label">AI 语音代接</span>
+            <span class="status-card-label">通话路由 &amp; 语音</span>
             <span id="card-voice-badge" class="pill pill-muted">--</span>
           </div>
           <div id="card-voice-main" class="status-card-value">--</div>
-          <div id="card-voice-sub" class="status-card-sub">空闲待机</div>
+          <div id="card-voice-sub" class="status-card-sub text-ellipsis">空闲待机</div>
         </article>
 
         <article class="status-card" id="card-alert-wrap">
@@ -334,27 +337,173 @@
 
       <!-- TAB 3: CALLS & RECORDINGS -->
       <section id="panel-calls" class="tab-panel hidden" role="tabpanel" aria-labelledby="tab-btn-calls">
-        <div class="card calls-card">
-          <div class="toolbar">
-            <div class="toolbar-group">
-              <h2 class="card-title">通话与录音记录</h2>
-              <span id="calls-count-badge" class="count-badge">0 通</span>
-            </div>
-            <div class="toolbar-group toolbar-search-group">
-              <div class="search-box">
-                <input
-                  id="calls-search"
-                  type="search"
-                  class="text-input search-input"
-                  placeholder="搜索来电号码或摘要..."
-                  autocomplete="off"
-                >
+        <div class="calls-stack">
+          <!-- Call Routing & Forwarding Control Card -->
+          <div class="card routing-card" id="routing-card">
+            <div class="card-header routing-card-header">
+              <div class="routing-title-group">
+                <h2 class="card-title">通话路由与呼叫转移</h2>
+                <span id="routing-current-badge" class="pill pill-muted">加载中...</span>
               </div>
-              <button type="button" id="calls-refresh-btn" class="btn btn-secondary btn-sm">刷新</button>
+              <span class="card-hint">修改后立即生效并同步写入配置</span>
             </div>
+
+            <form id="routing-form" class="routing-form" novalidate>
+              <div class="routing-modes" role="radiogroup" aria-label="通话路由模式">
+                <label class="routing-mode-option" data-mode-option="forward_then_ai">
+                  <input type="radio" name="routing-mode" value="forward_then_ai" class="routing-mode-radio">
+                  <span class="routing-mode-body">
+                    <span class="routing-mode-head">
+                      <span class="routing-mode-title">先转人工，无人接听转 AI 代接</span>
+                      <span class="pill pill-accent routing-mode-tag">转接→AI</span>
+                    </span>
+                    <span class="routing-mode-desc">来电先响铃并呼叫目标号码，超时未接或拒接后自动切换 AI 助理接听</span>
+                  </span>
+                </label>
+
+                <label class="routing-mode-option" data-mode-option="forward">
+                  <input type="radio" name="routing-mode" value="forward" class="routing-mode-radio">
+                  <span class="routing-mode-body">
+                    <span class="routing-mode-head">
+                      <span class="routing-mode-title">仅呼叫转移（纯人工转接）</span>
+                      <span class="pill pill-success routing-mode-tag">纯转接</span>
+                    </span>
+                    <span class="routing-mode-desc">来电直接桥接转呼至目标号码，超时或未接不启用 AI 代接</span>
+                  </span>
+                </label>
+
+                <label class="routing-mode-option" data-mode-option="ai">
+                  <input type="radio" name="routing-mode" value="ai" class="routing-mode-radio">
+                  <span class="routing-mode-body">
+                    <span class="routing-mode-head">
+                      <span class="routing-mode-title">仅 AI 自动代接</span>
+                      <span class="pill pill-muted routing-mode-tag">AI代接</span>
+                    </span>
+                    <span class="routing-mode-desc">响铃延迟后由 AI 助理自动接听对话、录音并推送通话摘要</span>
+                  </span>
+                </label>
+
+                <label class="routing-mode-option" data-mode-option="notify_only">
+                  <input type="radio" name="routing-mode" value="notify_only" class="routing-mode-radio">
+                  <span class="routing-mode-body">
+                    <span class="routing-mode-head">
+                      <span class="routing-mode-title">仅通知，不接听</span>
+                      <span class="pill pill-warn routing-mode-tag">仅通知</span>
+                    </span>
+                    <span class="routing-mode-desc">来电仅通过 iMessage 推送提醒，不呼叫转移也不由 AI 自动接听</span>
+                  </span>
+                </label>
+              </div>
+
+              <!-- Forwarding Fields (auto-shown & highlighted for forward / forward_then_ai) -->
+              <div id="routing-forward-panel" class="routing-subpanel routing-forward-panel hidden">
+                <div class="routing-subpanel-title">呼叫转移参数</div>
+                <div class="routing-grid">
+                  <div class="form-group routing-span-2">
+                    <label for="routing-forward-to" class="form-label">转接目标号码 (E.164)</label>
+                    <input
+                      id="routing-forward-to"
+                      type="tel"
+                      inputmode="tel"
+                      class="text-input mono"
+                      placeholder="+86... 或 +1..."
+                      autocomplete="off"
+                      spellcheck="false"
+                    >
+                    <span class="field-hint">请以国际区号 + 开头（支持套餐包含的国际长途号码，内置防自环回拨保护）</span>
+                  </div>
+
+                  <div class="form-group">
+                    <label for="routing-ring-timeout" class="form-label">转接响铃超时</label>
+                    <input
+                      id="routing-ring-timeout"
+                      type="text"
+                      class="text-input mono"
+                      placeholder="16s"
+                      autocomplete="off"
+                      spellcheck="false"
+                    >
+                    <span class="field-hint">建议 12s–18s，避免运营商语音信箱抢接</span>
+                  </div>
+
+                  <div class="form-group">
+                    <label for="routing-max-duration" class="form-label">转接最长时长</label>
+                    <input
+                      id="routing-max-duration"
+                      type="text"
+                      class="text-input mono"
+                      placeholder="10m"
+                      autocomplete="off"
+                      spellcheck="false"
+                    >
+                    <span class="field-hint">单次转接通话上限（如 10m、30m）</span>
+                  </div>
+                </div>
+
+                <label class="toggle-row" for="routing-forward-record">
+                  <span class="toggle-text">
+                    <span class="toggle-label">转接通话双向立体声录音</span>
+                    <span class="field-hint">左声道保存主叫音频、右声道保存被叫音频（0600 本地 WAV）</span>
+                  </span>
+                  <span class="switch-wrap">
+                    <input id="routing-forward-record" type="checkbox" class="switch-input">
+                    <span class="switch-track" aria-hidden="true"></span>
+                  </span>
+                </label>
+              </div>
+
+              <!-- AI Ring Delay Field -->
+              <div id="routing-ai-panel" class="routing-subpanel routing-ai-panel">
+                <div class="routing-grid">
+                  <div class="form-group">
+                    <label for="routing-ring-delay" class="form-label">AI 响铃等待时长 (ring_delay)</label>
+                    <input
+                      id="routing-ring-delay"
+                      type="text"
+                      class="text-input mono"
+                      placeholder="5s"
+                      autocomplete="off"
+                      spellcheck="false"
+                    >
+                    <span class="field-hint">「仅 AI 自动代接」模式下响铃等待后接听（如 5s）</span>
+                  </div>
+                </div>
+              </div>
+
+              <div id="routing-form-error" class="inline-alert inline-alert-error hidden" role="alert"></div>
+
+              <div class="routing-actions">
+                <button type="submit" id="routing-save-btn" class="btn btn-primary">
+                  <span class="btn-spinner hidden" aria-hidden="true"></span>
+                  <span class="btn-label">保存并立即生效</span>
+                </button>
+              </div>
+            </form>
           </div>
 
-          <div id="calls-list" class="calls-list" aria-live="polite"></div>
+          <!-- Call History Card -->
+          <div class="card calls-card">
+            <div class="toolbar">
+              <div class="toolbar-group">
+                <h2 class="card-title">通话与录音记录</h2>
+                <span id="calls-count-badge" class="count-badge">0 通</span>
+              </div>
+              <div class="toolbar-group toolbar-search-group">
+                <div class="search-box">
+                  <input
+                    id="calls-search"
+                    type="search"
+                    class="text-input search-input"
+                    placeholder="搜索来电号码或摘要..."
+                    autocomplete="off"
+                  >
+                </div>
+                <button type="button" id="calls-refresh-btn" class="btn btn-secondary btn-sm">刷新</button>
+              </div>
+            </div>
+
+            <div id="calls-list" class="calls-list" aria-live="polite"></div>
+          </div>
         </div>
       </section>
     </div>

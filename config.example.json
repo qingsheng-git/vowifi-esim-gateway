@@ -31,6 +31,11 @@
   "voice": {
     "enabled": false,
     "auto_answer": true,
+    "mode": "ai",
+    "forward_to": "+15550100199",
+    "forward_ring_timeout": "16s",
+    "forward_max_duration": "10m",
+    "forward_record": true,
     "ring_delay": "5s",
     "allowed_callers": [],
     "max_call_duration": "3m",

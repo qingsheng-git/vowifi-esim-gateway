@@ -25,6 +25,8 @@ type CallRecord struct {
 	CallID         string `json:"call_id"`
 	From           string `json:"from"`
 	To             string `json:"to"`
+	Mode           string `json:"mode,omitempty"`
+	ForwardedTo    string `json:"forwarded_to,omitempty"`
 	StartedAt      string `json:"started_at"`
 	AnsweredAt     string `json:"answered_at,omitempty"`
 	EndedAt        string `json:"ended_at"`
@@ -159,9 +161,27 @@ func renderCallMarkdown(rec CallRecord) string {
 		fmt.Fprintf(&b, "- **结束时间**: %s\n", formatDisplayTime(rec.EndedAt))
 	}
 	fmt.Fprintf(&b, "- **通话时长**: %s\n", formatDurationCN(rec.DurationSec))
+	mode := strings.ToLower(strings.TrimSpace(rec.Mode))
+	fwd := strings.TrimSpace(rec.ForwardedTo)
 	if rec.Answered {
-		b.WriteString("- **接听状态**: 已自动接听\n")
+		switch mode {
+		case "forward":
+			if fwd != "" {
+				fmt.Fprintf(&b, "- **已转接至**: %s\n", fwd)
+			}
+			b.WriteString("- **接听状态**: 已人工转接\n")
+		case "forward_then_ai":
+			if fwd != "" {
+				fmt.Fprintf(&b, "- **转接目标**: %s（未接听）\n", fwd)
+			}
+			b.WriteString("- **接听状态**: 转接未接听，已由 AI 代接\n")
+		default:
+			b.WriteString("- **接听状态**: 已自动接听\n")
+		}
 	} else {
+		if fwd != "" {
+			fmt.Fprintf(&b, "- **转接目标**: %s\n", fwd)
+		}
 		b.WriteString("- **接听状态**: 未接听\n")
 	}
 	if rec.Codec != "" {
@@ -174,28 +194,31 @@ func renderCallMarkdown(rec CallRecord) string {
 		fmt.Fprintf(&b, "- **立体声录音**: `%s`\n", rec.WAVPath)
 	}
 
-	b.WriteString("\n## 通话摘要\n\n")
-	if strings.TrimSpace(rec.Summary) != "" {
-		b.WriteString(strings.TrimSpace(rec.Summary))
-		b.WriteByte('\n')
-	} else {
-		b.WriteString("（无摘要）\n")
-	}
+	pureHumanForward := (mode == "forward" || mode == "") && fwd != "" && rec.Answered && len(rec.Turns) == 0 && strings.TrimSpace(rec.Summary) == ""
+	if !pureHumanForward {
+		b.WriteString("\n## 通话摘要\n\n")
+		if strings.TrimSpace(rec.Summary) != "" {
+			b.WriteString(strings.TrimSpace(rec.Summary))
+			b.WriteByte('\n')
+		} else {
+			b.WriteString("（无摘要）\n")
+		}
 
-	b.WriteString("\n## 对话记录\n\n")
-	if len(rec.Turns) == 0 {
-		b.WriteString("（无有效对话）\n")
-	} else {
-		for _, t := range rec.Turns {
-			who := "对方"
-			if t.Role == "assistant" {
-				who = "AI 助理"
-			}
-			ts := formatTurnClock(t.At)
-			if ts != "" {
-				fmt.Fprintf(&b, "- **[%s] %s**: %s\n", ts, who, strings.TrimSpace(t.Text))
-			} else {
-				fmt.Fprintf(&b, "- **%s**: %s\n", who, strings.TrimSpace(t.Text))
+		b.WriteString("\n## 对话记录\n\n")
+		if len(rec.Turns) == 0 {
+			b.WriteString("（无有效对话）\n")
+		} else {
+			for _, t := range rec.Turns {
+				who := "对方"
+				if t.Role == "assistant" {
+					who = "AI 助理"
+				}
+				ts := formatTurnClock(t.At)
+				if ts != "" {
+					fmt.Fprintf(&b, "- **[%s] %s**: %s\n", ts, who, strings.TrimSpace(t.Text))
+				} else {
+					fmt.Fprintf(&b, "- **%s**: %s\n", who, strings.TrimSpace(t.Text))
+				}
 			}
 		}
 	}
@@ -205,11 +228,20 @@ func renderCallMarkdown(rec CallRecord) string {
 // FormatCallSummaryIMessage formats a concise Chinese iMessage notification for a completed call.
 func FormatCallSummaryIMessage(rec CallRecord) string {
 	var b strings.Builder
+	mode := strings.ToLower(strings.TrimSpace(rec.Mode))
 	if rec.Answered {
-		if rec.To != "" {
-			fmt.Fprintf(&b, "📞 [Tello 语音代接 %s]\n", rec.To)
+		if mode == "forward" {
+			if rec.To != "" {
+				fmt.Fprintf(&b, "📞 [Tello 来电转接 %s]\n", rec.To)
+			} else {
+				b.WriteString("📞 [Tello 来电转接]\n")
+			}
 		} else {
-			b.WriteString("📞 [Tello 语音代接]\n")
+			if rec.To != "" {
+				fmt.Fprintf(&b, "📞 [Tello 语音代接 %s]\n", rec.To)
+			} else {
+				b.WriteString("📞 [Tello 语音代接]\n")
+			}
 		}
 	} else {
 		if rec.To != "" {
@@ -224,6 +256,22 @@ func FormatCallSummaryIMessage(rec CallRecord) string {
 		from = "未知号码"
 	}
 	fmt.Fprintf(&b, "来电: %s\n", from)
+	if rec.Answered {
+		switch mode {
+		case "forward":
+			if fwd := strings.TrimSpace(rec.ForwardedTo); fwd != "" {
+				fmt.Fprintf(&b, "🔀 已转接至: %s\n", fwd)
+			}
+			b.WriteString("接听状态: 已人工转接\n")
+		case "forward_then_ai":
+			if fwd := strings.TrimSpace(rec.ForwardedTo); fwd != "" {
+				fmt.Fprintf(&b, "转接目标: %s\n", fwd)
+			}
+			b.WriteString("接听状态: 转接未接听，已由 AI 代接\n")
+		}
+	} else if fwd := strings.TrimSpace(rec.ForwardedTo); fwd != "" {
+		fmt.Fprintf(&b, "转接目标: %s\n", fwd)
+	}
 	fmt.Fprintf(&b, "时长: %s", formatDurationCN(rec.DurationSec))
 	if rec.HangupReason != "" {
 		fmt.Fprintf(&b, "（%s）", rec.HangupReason)
@@ -237,7 +285,16 @@ func FormatCallSummaryIMessage(rec CallRecord) string {
 	if s := strings.TrimSpace(rec.Summary); s != "" {
 		fmt.Fprintf(&b, "摘要: %s\n", s)
 	} else if !rec.Answered {
-		b.WriteString("摘要: 对方在自动接听前挂断或未接听。\n")
+		switch rec.HangupReason {
+		case "forward_unanswered":
+			b.WriteString("摘要: 来电转接无人接听。\n")
+		case "caller_cancelled_during_forward":
+			b.WriteString("摘要: 对方在转接响铃期间挂断。\n")
+		default:
+			b.WriteString("摘要: 对方在自动接听前挂断或未接听。\n")
+		}
+	} else if mode == "forward" {
+		b.WriteString("摘要: 来电已成功转接并完成人工通话。\n")
 	}
 
 	if len(rec.Turns) > 0 {

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -131,13 +132,19 @@ func TestAuthLoginCookieBearerLogoutAndRateLimit(t *testing.T) {
 	}
 
 	// Protected endpoints must reject unauthenticated requests with 401.
-	for _, ep := range []string{"/status", "/api/messages", "/api/calls", "/api/logs", "/api/logs/stream"} {
+	for _, ep := range []string{"/status", "/api/messages", "/api/calls", "/api/voice/routing", "/api/logs", "/api/logs/stream"} {
 		req = httptest.NewRequest(http.MethodGet, ep, nil)
 		rec = httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
 		if rec.Code != http.StatusUnauthorized {
 			t.Fatalf("GET %s without auth status=%d, want 401", ep, rec.Code)
 		}
+	}
+	req = httptest.NewRequest(http.MethodPut, "/api/voice/routing", strings.NewReader(`{"mode":"ai"}`))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("PUT /api/voice/routing without auth status=%d, want 401", rec.Code)
 	}
 
 	// Bearer auth works.
@@ -544,5 +551,182 @@ func TestLogsTailFilterAndSSEStream(t *testing.T) {
 	}
 	if gotLogEvent.Level != "INFO" || gotLogEvent.Msg != "streamed hello from test" {
 		t.Fatalf("unexpected SSE log event: %+v", gotLogEvent)
+	}
+}
+
+func TestVoiceRoutingEndpoints(t *testing.T) {
+	const rawToken = "tok-routing"
+	srv, storageDir, _ := newTestServer(t, "127.0.0.1:18080", rawToken)
+	h := srv.httpServer.Handler
+
+	// 1. Unauthenticated GET & PUT must return 401 even before controller is configured.
+	req := httptest.NewRequest(http.MethodGet, "/api/voice/routing", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated GET /api/voice/routing status=%d, want 401", rec.Code)
+	}
+
+	req = httptest.NewRequest(http.MethodPut, "/api/voice/routing", strings.NewReader(`{"mode":"ai"}`))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated PUT /api/voice/routing status=%d, want 401", rec.Code)
+	}
+
+	// 2. Authenticated GET & PUT before SetVoiceRouting return 503.
+	req = httptest.NewRequest(http.MethodGet, "/api/voice/routing", nil)
+	req.Header.Set("Authorization", "Bearer "+rawToken)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("unconfigured GET /api/voice/routing status=%d, want 503", rec.Code)
+	}
+
+	req = httptest.NewRequest(http.MethodPut, "/api/voice/routing", strings.NewReader(`{"mode":"ai"}`))
+	req.Header.Set("Authorization", "Bearer "+rawToken)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("unconfigured PUT /api/voice/routing status=%d, want 503", rec.Code)
+	}
+
+	// 3. Wire SetVoiceRouting with real SaveVoiceRouting persistence to a temp config.json.
+	cfgPath := filepath.Join(storageDir, "config.json")
+	initialCfg := appconfig.Default()
+	initialCfg.IMEI = "490154203237518"
+	initialCfg.HTTPAPI.Token = rawToken
+	initialCfg.Voice.Enabled = true
+	rawCfg, err := json.MarshalIndent(initialCfg, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal initial config: %v", err)
+	}
+	if err := os.WriteFile(cfgPath, rawCfg, 0o600); err != nil {
+		t.Fatalf("write temp config.json: %v", err)
+	}
+
+	current := appconfig.VoiceRoutingPatch{
+		Mode:               "ai",
+		ForwardTo:          "",
+		ForwardRingTimeout: "16s",
+		ForwardMaxDuration: "10m",
+		ForwardRecord:      true,
+		RingDelay:          "5s",
+	}
+	var persistErr error
+
+	srv.SetVoiceRouting(
+		func() appconfig.VoiceRoutingPatch { return current },
+		func(p appconfig.VoiceRoutingPatch) error {
+			if persistErr != nil {
+				return persistErr
+			}
+			if err := appconfig.SaveVoiceRouting(cfgPath, p); err != nil {
+				return err
+			}
+			current = p
+			return nil
+		},
+	)
+
+	// 4. GET returns current routing.
+	req = httptest.NewRequest(http.MethodGet, "/api/voice/routing", nil)
+	req.Header.Set("Authorization", "Bearer "+rawToken)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/voice/routing status=%d, want 200, body=%s", rec.Code, rec.Body.String())
+	}
+	var routingResp struct {
+		OK      bool                        `json:"ok"`
+		Routing appconfig.VoiceRoutingPatch `json:"routing"`
+		Error   string                      `json:"error"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &routingResp); err != nil {
+		t.Fatalf("decode GET routing response: %v", err)
+	}
+	if !routingResp.OK || routingResp.Routing.Mode != "ai" || routingResp.Routing.RingDelay != "5s" {
+		t.Fatalf("unexpected initial routing response: %+v", routingResp)
+	}
+
+	// 5. Validation errors must return 400.
+	badBodies := []struct {
+		name string
+		body string
+	}{
+		{name: "malformed_json", body: `{bad`},
+		{name: "unknown_field", body: `{"mode":"ai","unknown_key":1}`},
+		{name: "invalid_mode", body: `{"mode":"invalid_mode"}`},
+		{name: "forward_missing_phone", body: `{"mode":"forward_then_ai","forward_to":""}`},
+		{name: "forward_bad_e164", body: `{"mode":"forward","forward_to":"15550100199"}`},
+		{name: "bad_ring_timeout", body: `{"mode":"forward_then_ai","forward_to":"+15550100199","forward_ring_timeout":"notaduration"}`},
+		{name: "bad_ring_delay", body: `{"mode":"ai","ring_delay":"-2s"}`},
+	}
+	for _, tc := range badBodies {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPut, "/api/voice/routing", strings.NewReader(tc.body))
+			req.Header.Set("Authorization", "Bearer "+rawToken)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("PUT %s status=%d, want 400, body=%s", tc.name, rec.Code, rec.Body.String())
+			}
+		})
+	}
+
+	// 6. Valid PUT updates runtime state AND persists to config.json with 0600 mode intact.
+	validBody := `{
+		"mode": "forward_then_ai",
+		"forward_to": "+15550100199",
+		"forward_ring_timeout": "16s",
+		"forward_max_duration": "10m",
+		"forward_record": true,
+		"ring_delay": "5s"
+	}`
+	req = httptest.NewRequest(http.MethodPut, "/api/voice/routing", strings.NewReader(validBody))
+	req.Header.Set("Authorization", "Bearer "+rawToken)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("valid PUT /api/voice/routing status=%d, want 200, body=%s", rec.Code, rec.Body.String())
+	}
+	routingResp = struct {
+		OK      bool                        `json:"ok"`
+		Routing appconfig.VoiceRoutingPatch `json:"routing"`
+		Error   string                      `json:"error"`
+	}{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &routingResp); err != nil {
+		t.Fatalf("decode PUT routing response: %v", err)
+	}
+	if !routingResp.OK ||
+		routingResp.Routing.Mode != "forward_then_ai" ||
+		routingResp.Routing.ForwardTo != "+15550100199" ||
+		routingResp.Routing.ForwardRingTimeout != "16s" ||
+		routingResp.Routing.ForwardMaxDuration != "10m" ||
+		!routingResp.Routing.ForwardRecord ||
+		routingResp.Routing.RingDelay != "5s" {
+		t.Fatalf("unexpected updated routing: %+v", routingResp)
+	}
+
+	// Verify config.json on disk persisted cleanly without losing unrelated keys.
+	reloaded, err := appconfig.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("reload persisted config.json: %v", err)
+	}
+	if reloaded.IMEI != "490154203237518" || reloaded.HTTPAPI.Token != rawToken {
+		t.Fatalf("unrelated config fields altered: imei=%q token=%q", reloaded.IMEI, reloaded.HTTPAPI.Token)
+	}
+	if reloaded.Voice.Mode != "forward_then_ai" || reloaded.Voice.ForwardTo != "+15550100199" || reloaded.Voice.ForwardRingTimeout != "16s" {
+		t.Fatalf("persisted voice routing mismatch: %+v", reloaded.Voice)
+	}
+
+	// 7. Persistence error returns 500.
+	persistErr = errors.New("disk full")
+	req = httptest.NewRequest(http.MethodPut, "/api/voice/routing", strings.NewReader(`{"mode":"notify_only","forward_to":"+15550100199","forward_ring_timeout":"16s","forward_max_duration":"10m","forward_record":false,"ring_delay":"5s"}`))
+	req.Header.Set("Authorization", "Bearer "+rawToken)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("persist error PUT status=%d, want 500, body=%s", rec.Code, rec.Body.String())
 	}
 }

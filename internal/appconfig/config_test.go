@@ -320,4 +320,176 @@ func TestRepoConfigFilesLoadCleanly(t *testing.T) {
 	if cfg.Voice.Enabled {
 		t.Fatalf("expected config.example.json voice.enabled to be false")
 	}
+	if cfg.Voice.Mode != "ai" || cfg.Voice.ForwardTo != "+15550100199" {
+		t.Fatalf("unexpected routing defaults in config.example.json: mode=%q forward_to=%q", cfg.Voice.Mode, cfg.Voice.ForwardTo)
+	}
+	if cfg.Voice.ForwardRingTimeoutDuration() != 16*time.Second || cfg.Voice.ForwardMaxDurationVal() != 10*time.Minute || !cfg.Voice.ForwardRecord {
+		t.Fatalf("unexpected forward settings in config.example.json: %+v", cfg.Voice)
+	}
+}
+
+func TestVoiceConfigEffectiveModeAndForwardDurations(t *testing.T) {
+	def := appconfig.Default().Voice
+	if def.Mode != "ai" || def.ForwardRingTimeout != "16s" || def.ForwardMaxDuration != "10m" || !def.ForwardRecord {
+		t.Fatalf("unexpected Default().Voice routing defaults: %+v", def)
+	}
+
+	modeCases := []struct {
+		name string
+		cfg  appconfig.VoiceConfig
+		want string
+	}{
+		{name: "explicit forward_then_ai", cfg: appconfig.VoiceConfig{Mode: " Forward_Then_AI ", Enabled: false}, want: "forward_then_ai"},
+		{name: "explicit notify_only", cfg: appconfig.VoiceConfig{Mode: "notify_only", Enabled: true, AutoAnswer: true}, want: "notify_only"},
+		{name: "legacy disabled", cfg: appconfig.VoiceConfig{Enabled: false, AutoAnswer: true}, want: "notify_only"},
+		{name: "legacy enabled auto_answer true", cfg: appconfig.VoiceConfig{Enabled: true, AutoAnswer: true}, want: "ai"},
+		{name: "legacy enabled auto_answer false", cfg: appconfig.VoiceConfig{Enabled: true, AutoAnswer: false}, want: "notify_only"},
+	}
+	for _, tc := range modeCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.cfg.EffectiveMode(); got != tc.want {
+				t.Fatalf("EffectiveMode() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+
+	if got := (appconfig.VoiceConfig{}).ForwardRingTimeoutDuration(); got != 16*time.Second {
+		t.Fatalf("default ForwardRingTimeoutDuration = %v, want 16s", got)
+	}
+	if got := (appconfig.VoiceConfig{ForwardRingTimeout: "2s"}).ForwardRingTimeoutDuration(); got != 5*time.Second {
+		t.Fatalf("low clamp ForwardRingTimeoutDuration = %v, want 5s", got)
+	}
+	if got := (appconfig.VoiceConfig{ForwardRingTimeout: "45s"}).ForwardRingTimeoutDuration(); got != 30*time.Second {
+		t.Fatalf("high clamp ForwardRingTimeoutDuration = %v, want 30s", got)
+	}
+	if got := (appconfig.VoiceConfig{ForwardRingTimeout: "20s"}).ForwardRingTimeoutDuration(); got != 20*time.Second {
+		t.Fatalf("valid ForwardRingTimeoutDuration = %v, want 20s", got)
+	}
+	if got := (appconfig.VoiceConfig{}).ForwardMaxDurationVal(); got != 10*time.Minute {
+		t.Fatalf("default ForwardMaxDurationVal = %v, want 10m", got)
+	}
+	if got := (appconfig.VoiceConfig{ForwardMaxDuration: "15m"}).ForwardMaxDurationVal(); got != 15*time.Minute {
+		t.Fatalf("custom ForwardMaxDurationVal = %v, want 15m", got)
+	}
+	if got := (appconfig.VoiceConfig{RingDelay: "0s"}).RingDelayDuration(); got != 0 {
+		t.Fatalf("RingDelayDuration(0s) = %v, want 0", got)
+	}
+}
+
+func TestValidateVoiceRoutingPatch(t *testing.T) {
+	validCases := []appconfig.VoiceRoutingPatch{
+		{Mode: "ai", RingDelay: "0s"},
+		{Mode: "notify_only"},
+		{Mode: "forward", ForwardTo: "+15550100199", ForwardRingTimeout: "16s", ForwardMaxDuration: "10m", ForwardRecord: true, RingDelay: "5s"},
+		{Mode: "forward_then_ai", ForwardTo: "+8613800138000", ForwardRingTimeout: "5s", ForwardMaxDuration: "60m", RingDelay: "30s"},
+	}
+	for i, p := range validCases {
+		if err := appconfig.ValidateVoiceRoutingPatch(p); err != nil {
+			t.Errorf("valid case %d (%+v) failed: %v", i, p, err)
+		}
+	}
+
+	invalidCases := []struct {
+		name string
+		p    appconfig.VoiceRoutingPatch
+	}{
+		{name: "bad mode", p: appconfig.VoiceRoutingPatch{Mode: "voicemail"}},
+		{name: "forward missing number", p: appconfig.VoiceRoutingPatch{Mode: "forward"}},
+		{name: "forward_then_ai non-e164", p: appconfig.VoiceRoutingPatch{Mode: "forward_then_ai", ForwardTo: "5550100199"}},
+		{name: "forward_to leading zero country", p: appconfig.VoiceRoutingPatch{Mode: "forward", ForwardTo: "+015550100199"}},
+		{name: "ring timeout too small", p: appconfig.VoiceRoutingPatch{Mode: "ai", ForwardRingTimeout: "4s"}},
+		{name: "ring timeout too large", p: appconfig.VoiceRoutingPatch{Mode: "ai", ForwardRingTimeout: "31s"}},
+		{name: "max duration too small", p: appconfig.VoiceRoutingPatch{Mode: "ai", ForwardMaxDuration: "20s"}},
+		{name: "max duration too large", p: appconfig.VoiceRoutingPatch{Mode: "ai", ForwardMaxDuration: "61m"}},
+		{name: "ring delay negative", p: appconfig.VoiceRoutingPatch{Mode: "ai", RingDelay: "-1s"}},
+		{name: "ring delay too large", p: appconfig.VoiceRoutingPatch{Mode: "ai", RingDelay: "31s"}},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := appconfig.ValidateVoiceRoutingPatch(tc.p); err == nil {
+				t.Fatalf("expected error for %+v, got nil", tc.p)
+			}
+		})
+	}
+}
+
+func TestSaveVoiceRoutingAtomicAndPreservesOtherKeys(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	initial := `{
+  "imei": "490154203237518",
+  "http_api": {
+    "enabled": true,
+    "listen": "127.0.0.1:18080",
+    "token": "secret-token-keep-me"
+  },
+  "voice": {
+    "enabled": false,
+    "auto_answer": false,
+    "greeting": "custom greeting preserved",
+    "tts_url": "http://127.0.0.1:18766/tts"
+  }
+}
+`
+	if err := os.WriteFile(cfgPath, []byte(initial), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	patch := appconfig.VoiceRoutingPatch{
+		Mode:               "forward_then_ai",
+		ForwardTo:          "+15550100199",
+		ForwardRingTimeout: "18s",
+		ForwardMaxDuration: "12m",
+		ForwardRecord:      true,
+		RingDelay:          "4s",
+	}
+	if err := appconfig.SaveVoiceRouting(cfgPath, patch); err != nil {
+		t.Fatalf("SaveVoiceRouting failed: %v", err)
+	}
+
+	info, err := os.Stat(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("saved config perm = %o, want 0600", perm)
+	}
+
+	loaded, err := appconfig.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load after SaveVoiceRouting failed: %v", err)
+	}
+	if loaded.HTTPAPI.Token != "secret-token-keep-me" || loaded.IMEI != "490154203237518" {
+		t.Fatalf("unrelated keys were modified: %+v", loaded)
+	}
+	if loaded.Voice.Greeting != "custom greeting preserved" || loaded.Voice.TTSURL != "http://127.0.0.1:18766/tts" {
+		t.Fatalf("unrelated voice keys were modified: %+v", loaded.Voice)
+	}
+	if !loaded.Voice.Enabled || !loaded.Voice.AutoAnswer {
+		t.Fatalf("expected enabled=true auto_answer=true for forward_then_ai, got %+v", loaded.Voice)
+	}
+	if loaded.Voice.Mode != "forward_then_ai" || loaded.Voice.ForwardTo != "+15550100199" ||
+		loaded.Voice.ForwardRingTimeout != "18s" || loaded.Voice.ForwardMaxDuration != "12m" ||
+		!loaded.Voice.ForwardRecord || loaded.Voice.RingDelay != "4s" {
+		t.Fatalf("voice routing fields mismatch: %+v", loaded.Voice)
+	}
+
+	// Switching to notify_only sets enabled=false, auto_answer=false while keeping other fields intact.
+	if err := appconfig.SaveVoiceRouting(cfgPath, appconfig.VoiceRoutingPatch{
+		Mode:          "notify_only",
+		ForwardTo:     "+15550100199",
+		ForwardRecord: false,
+	}); err != nil {
+		t.Fatalf("SaveVoiceRouting(notify_only) failed: %v", err)
+	}
+	loaded2, err := appconfig.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load after notify_only failed: %v", err)
+	}
+	if loaded2.Voice.Enabled || loaded2.Voice.AutoAnswer || loaded2.Voice.EffectiveMode() != "notify_only" {
+		t.Fatalf("expected notify_only with enabled/auto_answer false, got %+v", loaded2.Voice)
+	}
+	if loaded2.Voice.Greeting != "custom greeting preserved" {
+		t.Fatalf("greeting lost after second save: %q", loaded2.Voice.Greeting)
+	}
 }

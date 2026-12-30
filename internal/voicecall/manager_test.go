@@ -3,6 +3,7 @@ package voicecall
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -282,4 +283,375 @@ func TestManagerAllowlistBlocksAutoAnswer(t *testing.T) {
 	if mgr.ActiveCallInfo() != nil {
 		t.Fatalf("non-allowlisted caller must not occupy active call slot")
 	}
+}
+
+func TestSamePhoneNumber(t *testing.T) {
+	tests := []struct {
+		a, b string
+		want bool
+	}{
+		{"+15550100199", "+15550100199", true},
+		{"+15550100199", "5550100199", true},
+		{"5550100199", "+1-555-010-0199", true},
+		{"sip:+15550100199@ims.example.com", "+15550100199", true},
+		{"+8613800138000", "13800138000", true},
+		{"008613800138000", "+8613800138000", true},
+		{"+8613800138000", "+13800138000", false},
+		{"+15550100199", "+15550100198", false},
+		{"", "+15550100199", false},
+		{"", "", false},
+	}
+	for _, tc := range tests {
+		if got := samePhoneNumber(tc.a, tc.b); got != tc.want {
+			t.Errorf("samePhoneNumber(%q, %q) = %v, want %v", tc.a, tc.b, got, tc.want)
+		}
+	}
+}
+
+func TestManagerUpdateRoutingAndValidation(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	mgr := NewManager(appconfig.Default().Voice, nil, nil, logger)
+
+	if err := mgr.UpdateRouting(appconfig.VoiceRoutingPatch{Mode: "invalid"}); err == nil {
+		t.Fatal("expected error for invalid mode")
+	}
+	if err := mgr.UpdateRouting(appconfig.VoiceRoutingPatch{Mode: "forward", ForwardTo: "not-e164"}); err == nil {
+		t.Fatal("expected error for invalid forward_to")
+	}
+	if err := mgr.UpdateRouting(appconfig.VoiceRoutingPatch{Mode: "forward_then_ai", ForwardTo: "+15550100199", ForwardRingTimeout: "2s"}); err == nil {
+		t.Fatal("expected error for out-of-range forward_ring_timeout")
+	}
+
+	want := appconfig.VoiceRoutingPatch{
+		Mode:               "forward_then_ai",
+		ForwardTo:          "+15550100199",
+		ForwardRingTimeout: "18s",
+		ForwardMaxDuration: "12m",
+		ForwardRecord:      true,
+		RingDelay:          "3s",
+	}
+	if err := mgr.UpdateRouting(want); err != nil {
+		t.Fatalf("UpdateRouting failed: %v", err)
+	}
+	got := mgr.Routing()
+	if got != want {
+		t.Fatalf("Routing() = %+v, want %+v", got, want)
+	}
+
+	if err := mgr.UpdateRouting(appconfig.VoiceRoutingPatch{Mode: "notify_only", ForwardTo: "+15550100199"}); err != nil {
+		t.Fatalf("UpdateRouting(notify_only) failed: %v", err)
+	}
+	if mgr.Routing().Mode != "notify_only" {
+		t.Fatalf("Routing().Mode = %q, want notify_only", mgr.Routing().Mode)
+	}
+}
+
+func TestManagerNotifyOnlyDoesNotAnswer(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	mgr := NewManager(appconfig.VoiceConfig{
+		Enabled:    true,
+		AutoAnswer: true,
+		Mode:       "notify_only",
+	}, nil, nil, logger)
+
+	handle := newFakeCallHandle("call-notify-only")
+	mgr.handleIncoming(context.Background(), "+15550100100", "+15550100199", handle.ID(), handle)
+	mgr.Wait()
+
+	if handle.answered.Load() || handle.rejected.Load() {
+		t.Fatalf("notify_only must neither answer nor reject")
+	}
+	if mgr.ActiveCallInfo() != nil {
+		t.Fatalf("notify_only must not occupy active slot")
+	}
+}
+
+func TestManagerForwardThenAIFallbackOnDialError(t *testing.T) {
+	recordDir := t.TempDir()
+	cfg := appconfig.VoiceConfig{
+		Enabled:            true,
+		AutoAnswer:         true,
+		Mode:               "forward_then_ai",
+		ForwardTo:          "+15550100199",
+		ForwardRingTimeout: "5s",
+		ForwardMaxDuration: "1m",
+		ForwardRecord:      true,
+		RingDelay:          "2s", // Fallback should NOT wait this extra ring delay!
+		MaxCallDuration:    "5s",
+		SilenceHangup:      "5s",
+		RecordDir:          recordDir,
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	mgr := NewManager(cfg, nil, nil, logger)
+
+	var dialCalled atomic.Int32
+	mgr.setTestDialer(func(ctx context.Context, req imsvoice.DialRequest) (voiceCallHandle, error) {
+		dialCalled.Add(1)
+		if req.To != "+15550100199" {
+			t.Errorf("dial req.To = %q, want +15550100199", req.To)
+		}
+		return nil, errors.New("486 Busy Here")
+	})
+
+	handle := newFakeCallHandle("call-fallback-ai")
+	start := time.Now()
+	mgr.handleIncoming(context.Background(), "+15550100100", "+15550100123", handle.ID(), handle)
+
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if handle.answered.Load() && handle.writeCount.Load() >= 2 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !handle.answered.Load() {
+		t.Fatalf("expected immediate AI fallback answer after dial error")
+	}
+	if elapsed := time.Since(start); elapsed >= 1500*time.Millisecond {
+		t.Fatalf("AI fallback took %v; expected immediate answer without extra 2s ring_delay", elapsed)
+	}
+	if dialCalled.Load() != 1 {
+		t.Fatalf("dialCalled = %d, want 1", dialCalled.Load())
+	}
+
+	snap := mgr.ActiveCallInfo()
+	if snap == nil || snap.Mode != "forward_then_ai" || snap.ForwardedTo != "+15550100199" || snap.State != "active" {
+		t.Fatalf("unexpected ActiveCallInfo during AI fallback: %+v", snap)
+	}
+
+	mgr.HandleCallEvent(ims.CallEvent{
+		CallID: handle.ID(),
+		State:  imsvoice.CallStateEnded,
+		Cause:  "remote bye",
+	})
+	mgr.Wait()
+
+	raw, err := os.ReadFile(filepath.Join(recordDir, "calls.jsonl"))
+	if err != nil {
+		t.Fatalf("reading calls.jsonl: %v", err)
+	}
+	var rec voiceai.CallRecord
+	if err := json.Unmarshal([]byte(strings.TrimSpace(string(raw))), &rec); err != nil {
+		t.Fatal(err)
+	}
+	if !rec.Answered || rec.Mode != "forward_then_ai" || rec.ForwardedTo != "+15550100199" {
+		t.Fatalf("unexpected fallback CallRecord: %+v", rec)
+	}
+}
+
+func TestManagerForwardThenAICallerCancelsDuringDial(t *testing.T) {
+	recordDir := t.TempDir()
+	cfg := appconfig.VoiceConfig{
+		Enabled:            true,
+		AutoAnswer:         true,
+		Mode:               "forward_then_ai",
+		ForwardTo:          "+15550100199",
+		ForwardRingTimeout: "5s",
+		RecordDir:          recordDir,
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	mgr := NewManager(cfg, nil, nil, logger)
+
+	dialStarted := make(chan struct{})
+	var dialCanceled atomic.Bool
+	mgr.setTestDialer(func(ctx context.Context, req imsvoice.DialRequest) (voiceCallHandle, error) {
+		close(dialStarted)
+		<-ctx.Done()
+		dialCanceled.Store(true)
+		return nil, ctx.Err()
+	})
+
+	handle := newFakeCallHandle("call-cancel-during-dial")
+	mgr.handleIncoming(context.Background(), "+15550100100", "+15550100123", handle.ID(), handle)
+
+	select {
+	case <-dialStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("outbound dial did not start")
+	}
+
+	mgr.HandleCallEvent(ims.CallEvent{
+		CallID: handle.ID(),
+		State:  imsvoice.CallStateEnded,
+		Cause:  "caller cancel",
+	})
+	mgr.Wait()
+
+	if !dialCanceled.Load() {
+		t.Fatal("expected outbound dialCtx to be canceled when caller hung up")
+	}
+	if handle.answered.Load() {
+		t.Fatal("incoming call must not be answered when caller hung up during forward")
+	}
+
+	raw, err := os.ReadFile(filepath.Join(recordDir, "calls.jsonl"))
+	if err != nil {
+		t.Fatalf("reading calls.jsonl: %v", err)
+	}
+	var rec voiceai.CallRecord
+	if err := json.Unmarshal([]byte(strings.TrimSpace(string(raw))), &rec); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Answered || rec.HangupReason != "caller_cancelled_during_forward" {
+		t.Fatalf("unexpected missed record: %+v", rec)
+	}
+}
+
+func TestManagerForwardBridgedCallAndOutboundHangup(t *testing.T) {
+	recordDir := t.TempDir()
+	cfg := appconfig.VoiceConfig{
+		Enabled:            true,
+		AutoAnswer:         true,
+		Mode:               "forward",
+		ForwardTo:          "+15550100199",
+		ForwardRingTimeout: "5s",
+		ForwardMaxDuration: "1m",
+		ForwardRecord:      true,
+		RecordDir:          recordDir,
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	mgr := NewManager(cfg, nil, nil, logger)
+
+	outHandle := newFakeCallHandle("out-call-1")
+	outHandle.state = imsvoice.CallStateActive
+	outHandle.media = imsvoice.NegotiatedMedia{
+		AudioFormat: imsvoice.AudioFormat{
+			Codec:       imsvoice.CodecPCMU,
+			PayloadType: 0,
+			ClockRate:   8000,
+		},
+		Negotiated: true,
+	}
+
+	mgr.setTestDialer(func(ctx context.Context, req imsvoice.DialRequest) (voiceCallHandle, error) {
+		return outHandle, nil
+	})
+
+	inHandle := newFakeCallHandle("in-call-1")
+	mgr.handleIncoming(context.Background(), "+15550100100", "+15550100123", inHandle.ID(), inHandle)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if inHandle.answered.Load() && inHandle.writeCount.Load() >= 2 && outHandle.writeCount.Load() >= 2 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	snap := mgr.ActiveCallInfo()
+	if snap == nil || snap.Mode != "forward" || snap.ForwardedTo != "+15550100199" || snap.Codec != "AMR-WB/PCMU" {
+		t.Fatalf("unexpected ActiveCallInfo while bridged: %+v", snap)
+	}
+
+	// Simulate forwarded human hanging up (BYE on outbound call ID).
+	mgr.HandleCallEvent(ims.CallEvent{
+		CallID: outHandle.ID(),
+		State:  imsvoice.CallStateEnded,
+		Cause:  "remote bye",
+	})
+	mgr.Wait()
+
+	if !inHandle.hungUp.Load() {
+		t.Fatal("expected inbound leg to be hung up when outbound leg ended")
+	}
+
+	raw, err := os.ReadFile(filepath.Join(recordDir, "calls.jsonl"))
+	if err != nil {
+		t.Fatalf("reading calls.jsonl: %v", err)
+	}
+	var rec voiceai.CallRecord
+	if err := json.Unmarshal([]byte(strings.TrimSpace(string(raw))), &rec); err != nil {
+		t.Fatal(err)
+	}
+	if !rec.Answered || rec.Mode != "forward" || rec.ForwardedTo != "+15550100199" ||
+		rec.Codec != "AMR-WB/PCMU" || rec.HangupReason != "forwarded_hangup" || rec.WAVPath == "" {
+		t.Fatalf("unexpected bridged CallRecord: %+v", rec)
+	}
+	if _, err := os.Stat(rec.WAVPath); err != nil {
+		t.Fatalf("expected bridged WAV file %s to exist: %v", rec.WAVPath, err)
+	}
+}
+
+func TestManagerForwardUnansweredRejects480(t *testing.T) {
+	recordDir := t.TempDir()
+	cfg := appconfig.VoiceConfig{
+		Enabled:            true,
+		AutoAnswer:         true,
+		Mode:               "forward",
+		ForwardTo:          "+15550100199",
+		ForwardRingTimeout: "5s",
+		RecordDir:          recordDir,
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	mgr := NewManager(cfg, nil, nil, logger)
+	mgr.setTestDialer(func(ctx context.Context, req imsvoice.DialRequest) (voiceCallHandle, error) {
+		return nil, context.DeadlineExceeded
+	})
+
+	handle := newFakeCallHandle("call-fwd-unanswered")
+	mgr.handleIncoming(context.Background(), "+15550100100", "+15550100123", handle.ID(), handle)
+	mgr.Wait()
+
+	if !handle.rejected.Load() {
+		t.Fatal("expected pure forward unanswered call to be rejected")
+	}
+	handle.mu.Lock()
+	code := handle.rejectCode
+	handle.mu.Unlock()
+	if code != 480 {
+		t.Fatalf("reject code = %d, want 480", code)
+	}
+}
+
+func TestManagerAntiLoopSkipsDial(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	// Pure forward mode: caller == forward_to -> skips dial, does not answer.
+	var dialed atomic.Int32
+	mgrFwd := NewManager(appconfig.VoiceConfig{
+		Enabled:    true,
+		AutoAnswer: true,
+		Mode:       "forward",
+		ForwardTo:  "+15550100199",
+	}, nil, nil, logger)
+	mgrFwd.setTestDialer(func(ctx context.Context, req imsvoice.DialRequest) (voiceCallHandle, error) {
+		dialed.Add(1)
+		return nil, errors.New("should not dial")
+	})
+	h1 := newFakeCallHandle("call-loop-fwd")
+	mgrFwd.handleIncoming(context.Background(), "+15550100100", "+15550100199", h1.ID(), h1)
+	mgrFwd.Wait()
+	if dialed.Load() != 0 || h1.answered.Load() {
+		t.Fatalf("anti-loop in forward mode failed: dialed=%d answered=%v", dialed.Load(), h1.answered.Load())
+	}
+
+	// forward_then_ai mode: caller == forward_to -> skips dial, falls back to AI.
+	mgrFB := NewManager(appconfig.VoiceConfig{
+		Enabled:         true,
+		AutoAnswer:      true,
+		Mode:            "forward_then_ai",
+		ForwardTo:       "+15550100199",
+		RingDelay:       "20ms",
+		MaxCallDuration: "5s",
+		SilenceHangup:   "5s",
+		RecordDir:       t.TempDir(),
+	}, nil, nil, logger)
+	mgrFB.setTestDialer(func(ctx context.Context, req imsvoice.DialRequest) (voiceCallHandle, error) {
+		dialed.Add(1)
+		return nil, errors.New("should not dial")
+	})
+	h2 := newFakeCallHandle("call-loop-fb")
+	mgrFB.handleIncoming(context.Background(), "+15550100100", "5550100199", h2.ID(), h2)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if h2.answered.Load() {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if dialed.Load() != 0 || !h2.answered.Load() {
+		t.Fatalf("anti-loop in forward_then_ai failed: dialed=%d answered=%v", dialed.Load(), h2.answered.Load())
+	}
+	mgrFB.HandleCallEvent(ims.CallEvent{CallID: h2.ID(), State: imsvoice.CallStateEnded})
+	mgrFB.Wait()
 }

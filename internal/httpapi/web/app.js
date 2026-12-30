@@ -37,6 +37,9 @@
     calls: [],
     callsQuery: "",
     callsLoaded: false,
+    // Voice Routing
+    routing: null,
+    routingLoaded: false,
     // Modal
     activeMdText: "",
   };
@@ -147,11 +150,68 @@
     return `${m}分${String(s).padStart(2, "0")}秒`;
   }
 
+  function formatVoiceModeShort(mode) {
+    switch (String(mode || "").toLowerCase()) {
+      case "forward_then_ai":
+        return "转接→AI";
+      case "forward":
+        return "纯转接";
+      case "ai":
+        return "AI代接";
+      case "notify_only":
+        return "仅通知";
+      default:
+        return mode ? String(mode) : "未配置";
+    }
+  }
+
+  function formatVoiceModeTitle(mode) {
+    switch (String(mode || "").toLowerCase()) {
+      case "forward_then_ai":
+        return "先转人工，无人接听转 AI";
+      case "forward":
+        return "仅呼叫转移（纯人工）";
+      case "ai":
+        return "仅 AI 自动代接";
+      case "notify_only":
+        return "仅通知，不接听";
+      default:
+        return mode ? String(mode) : "未配置";
+    }
+  }
+
+  function voiceModePillClass(mode) {
+    switch (String(mode || "").toLowerCase()) {
+      case "forward_then_ai":
+        return "pill-accent";
+      case "forward":
+        return "pill-success";
+      case "ai":
+        return "pill-success";
+      case "notify_only":
+        return "pill-warn";
+      default:
+        return "pill-muted";
+    }
+  }
+
   function formatHangupReason(reason) {
     if (!reason) return "";
     const map = {
       caller_hangup: "对方挂断",
       caller_bye: "对方挂断",
+      caller_cancelled: "对方取消",
+      callee_hangup: "接听方挂断",
+      peer_hangup: "对方挂断",
+      forward_ended: "转接通话结束",
+      forwarded_ended: "转接通话结束",
+      forward_hangup: "转接方挂断",
+      forward_timeout: "转接超时未接",
+      forward_rejected: "转接被拒接",
+      forward_failed: "转接呼叫失败",
+      bridge_closed: "转接桥接结束",
+      loop_prevented: "防自环拦截",
+      notify_only: "仅通知模式",
       assistant_hangup: "AI 结束通话",
       assistant_done: "AI 结束通话",
       max_duration: "达到时长上限",
@@ -524,6 +584,24 @@
       pillText.textContent = "离线 / 告警";
     }
 
+    // Top bar voice routing mode pill
+    const routingPill = $("routing-mode-pill");
+    const routingPillText = $("routing-mode-pill-text");
+    const voiceMode = String(data.voice_mode || (state.routing && state.routing.mode) || "").toLowerCase();
+    const forwardTo = String(data.forward_to || (state.routing && state.routing.forward_to) || "").trim();
+    if (routingPill && routingPillText) {
+      if (voiceMode) {
+        routingPill.className = `status-pill ${voiceModePillClass(voiceMode)}`;
+        routingPillText.textContent = formatVoiceModeShort(voiceMode);
+        routingPill.title = forwardTo && (voiceMode === "forward" || voiceMode === "forward_then_ai")
+          ? `通话路由: ${formatVoiceModeTitle(voiceMode)} (${forwardTo})`
+          : `通话路由: ${formatVoiceModeTitle(voiceMode)}`;
+        routingPill.classList.remove("hidden");
+      } else {
+        routingPill.classList.add("hidden");
+      }
+    }
+
     // Updated timestamp
     const now = new Date();
     const pad = (n) => String(n).padStart(2, "0");
@@ -572,7 +650,7 @@
     tunnelEl.textContent = tunnelText;
     tunnelEl.title = tunnelText;
 
-    // Card 3: Voice AI
+    // Card 3: Voice Routing & AI
     const voiceWrap = $("card-voice-wrap");
     const voiceBadge = $("card-voice-badge");
     const voiceMain = $("card-voice-main");
@@ -589,17 +667,34 @@
       if (activeCall.codec || activeCall.Codec) callSubParts.push(activeCall.codec || activeCall.Codec);
       const dur = activeCall.duration_sec ?? activeCall.DurationSec;
       if (dur !== undefined && dur !== null) callSubParts.push(formatDuration(dur));
-      voiceSub.textContent = callSubParts.join(" · ") || "AI 正在接听通话";
+      voiceSub.textContent = callSubParts.join(" · ") || "正在处理通话";
+      voiceSub.title = voiceSub.textContent;
+    } else if (voiceMode) {
+      voiceBadge.className = `pill ${voiceModePillClass(voiceMode)}`;
+      voiceBadge.textContent = formatVoiceModeShort(voiceMode);
+      voiceMain.textContent = formatVoiceModeTitle(voiceMode);
+      if ((voiceMode === "forward_then_ai" || voiceMode === "forward") && forwardTo) {
+        voiceSub.textContent = `转接目标: ${forwardTo}`;
+      } else if (voiceMode === "ai") {
+        voiceSub.textContent = "来电响铃后由 AI 自动接听";
+      } else if (voiceMode === "notify_only") {
+        voiceSub.textContent = "来电仅推送通知，不自动接听";
+      } else {
+        voiceSub.textContent = "待机中";
+      }
+      voiceSub.title = voiceSub.textContent;
     } else if (data.voice_enabled) {
       voiceBadge.className = "pill pill-success";
-      voiceBadge.textContent = "开启中";
+      voiceBadge.textContent = "AI代接";
       voiceMain.textContent = "AI 代接就绪";
       voiceSub.textContent = "来电响铃后自动接听";
+      voiceSub.title = voiceSub.textContent;
     } else {
       voiceBadge.className = "pill pill-muted";
       voiceBadge.textContent = "已关闭";
       voiceMain.textContent = "语音代接未启用";
       voiceSub.textContent = "仅接收和发送短信";
+      voiceSub.title = voiceSub.textContent;
     }
 
     // Card 4: Alert State
@@ -655,6 +750,9 @@
       await loadLogsAndConnect();
     } else if (tabName === "calls") {
       closeLogStream();
+      if (options.forceLoad || !state.routingLoaded) {
+        loadVoiceRouting(false);
+      }
       if (options.forceLoad || !state.callsLoaded) {
         await loadCalls(false);
       }
@@ -1198,8 +1296,151 @@
   }
 
   // =========================================================================
-  // TAB 3: Calls & Recordings
+  // TAB 3: Voice Routing & Calls / Recordings
   // =========================================================================
+  function getSelectedRoutingMode() {
+    const checked = document.querySelector('input[name="routing-mode"]:checked');
+    return checked ? checked.value : "ai";
+  }
+
+  function syncRoutingFormVisibility(mode) {
+    const m = String(mode || "ai").toLowerCase();
+    document.querySelectorAll(".routing-mode-option").forEach((label) => {
+      const val = label.getAttribute("data-mode-option");
+      const isSelected = val === m;
+      label.classList.toggle("selected", isSelected);
+      const radio = label.querySelector('input[type="radio"]');
+      if (radio && radio.checked !== isSelected) {
+        radio.checked = isSelected;
+      }
+    });
+
+    const needsForward = m === "forward_then_ai" || m === "forward";
+    const needsAi = m === "forward_then_ai" || m === "ai";
+    const fwdPanel = $("routing-forward-panel");
+    const aiPanel = $("routing-ai-panel");
+    if (fwdPanel) fwdPanel.classList.toggle("hidden", !needsForward);
+    if (aiPanel) aiPanel.classList.toggle("hidden", !needsAi);
+  }
+
+  function applyRoutingToForm(routing) {
+    if (!routing) return;
+    state.routing = routing;
+    const mode = String(routing.mode || "ai").toLowerCase();
+    $("routing-forward-to").value = routing.forward_to || "";
+    $("routing-ring-timeout").value = routing.forward_ring_timeout || "16s";
+    $("routing-max-duration").value = routing.forward_max_duration || "10m";
+    $("routing-forward-record").checked = Boolean(routing.forward_record);
+    $("routing-ring-delay").value = routing.ring_delay || "5s";
+    syncRoutingFormVisibility(mode);
+
+    const badge = $("routing-current-badge");
+    if (badge) {
+      badge.className = `pill ${voiceModePillClass(mode)}`;
+      badge.textContent = formatVoiceModeShort(mode);
+    }
+
+    if (state.statusData) {
+      state.statusData.voice_mode = mode;
+      state.statusData.forward_to = routing.forward_to || "";
+      renderStatus(state.statusData);
+    }
+  }
+
+  async function loadVoiceRouting(showFeedback) {
+    const errBox = $("routing-form-error");
+    try {
+      const data = await apiFetch("/api/voice/routing");
+      if (data && data.routing) {
+        state.routingLoaded = true;
+        applyRoutingToForm(data.routing);
+        if (errBox) errBox.classList.add("hidden");
+        if (showFeedback) showToast("通话路由配置已刷新", "success");
+      }
+    } catch (err) {
+      if (err.status !== 401) {
+        const badge = $("routing-current-badge");
+        if (badge) {
+          badge.className = "pill pill-muted";
+          badge.textContent = "未就绪";
+        }
+        if (errBox) {
+          errBox.textContent = `加载通话路由失败: ${err.message}`;
+          errBox.classList.remove("hidden");
+        }
+      }
+    }
+  }
+
+  function initVoiceRoutingControls() {
+    const form = $("routing-form");
+    const saveBtn = $("routing-save-btn");
+    const errBox = $("routing-form-error");
+    if (!form) return;
+
+    document.querySelectorAll('input[name="routing-mode"]').forEach((radio) => {
+      radio.addEventListener("change", () => {
+        syncRoutingFormVisibility(radio.value);
+        if (errBox) errBox.classList.add("hidden");
+        if (radio.value === "forward_then_ai" || radio.value === "forward") {
+          const fwdInput = $("routing-forward-to");
+          if (fwdInput && !fwdInput.value.trim()) {
+            fwdInput.focus();
+          }
+        }
+      });
+    });
+
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const mode = getSelectedRoutingMode();
+      const forwardTo = $("routing-forward-to").value.trim();
+      const forwardRingTimeout = $("routing-ring-timeout").value.trim() || "16s";
+      const forwardMaxDuration = $("routing-max-duration").value.trim() || "10m";
+      const forwardRecord = $("routing-forward-record").checked;
+      const ringDelay = $("routing-ring-delay").value.trim() || "5s";
+
+      if ((mode === "forward_then_ai" || mode === "forward") && !/^\+[1-9]\d{6,14}$/.test(forwardTo)) {
+        errBox.textContent = "请输入合法的 E.164 目标号码（以 + 与非零国家码开头，共 7–15 位数字，例如 +86... 或 +1...）";
+        errBox.classList.remove("hidden");
+        $("routing-forward-to").focus();
+        return;
+      }
+
+      errBox.classList.add("hidden");
+      setButtonLoading(saveBtn, true, "正在保存...");
+
+      try {
+        const res = await apiFetch("/api/voice/routing", {
+          method: "PUT",
+          json: {
+            mode,
+            forward_to: forwardTo,
+            forward_ring_timeout: forwardRingTimeout,
+            forward_max_duration: forwardMaxDuration,
+            forward_record: forwardRecord,
+            ring_delay: ringDelay,
+          },
+        });
+        if (res && res.routing) {
+          state.routingLoaded = true;
+          applyRoutingToForm(res.routing);
+        }
+        showToast(`通话路由已保存并生效 (${formatVoiceModeShort(mode)})`, "success");
+        refreshStatus(false);
+      } catch (err) {
+        if (err.status !== 401) {
+          const msg = err.message || "保存失败";
+          errBox.textContent = `保存失败: ${msg}`;
+          errBox.classList.remove("hidden");
+          showToast(`保存通话路由失败: ${msg}`, "error");
+        }
+      } finally {
+        setButtonLoading(saveBtn, false, "保存并立即生效");
+      }
+    });
+  }
+
   async function loadCalls(showFeedback) {
     const listEl = $("calls-list");
     if (!state.callsLoaded) {
@@ -1233,7 +1474,7 @@
       const turnsText = Array.isArray(rec.turns)
         ? rec.turns.map((t) => t.text || "").join(" ")
         : "";
-      const hay = `${item.base_name || ""} ${rec.from || ""} ${rec.to || ""} ${rec.summary || ""} ${turnsText}`.toLowerCase();
+      const hay = `${item.base_name || ""} ${rec.from || ""} ${rec.to || ""} ${rec.mode || ""} ${rec.forwarded_to || ""} ${rec.summary || ""} ${turnsText}`.toLowerCase();
       return hay.includes(q);
     });
 
@@ -1251,6 +1492,20 @@
       const answered = Boolean(rec.answered);
       const caller = rec.from || base || "未知来电";
       const startedAt = rec.started_at || rec.answered_at || "";
+      const recMode = String(rec.mode || "").trim();
+      const forwardedTo = String(rec.forwarded_to || "").trim();
+      const turnsList = Array.isArray(rec.turns) ? rec.turns : [];
+
+      let answerLabel = "未接来电";
+      if (answered) {
+        if (forwardedTo && turnsList.length === 0 && recMode !== "ai") {
+          answerLabel = "已转接接通";
+        } else if (forwardedTo && turnsList.length > 0) {
+          answerLabel = "转接未接 · AI 代接";
+        } else {
+          answerLabel = "AI 已接听";
+        }
+      }
 
       const card = el("article", "call-card");
 
@@ -1262,11 +1517,17 @@
         el(
           "span",
           `pill ${answered ? "pill-success" : "pill-warn"}`,
-          answered ? "AI 已接听" : "未接来电"
+          answerLabel
         )
       );
 
       const badges = el("div", "call-badges");
+      if (recMode) {
+        badges.appendChild(el("span", `pill ${voiceModePillClass(recMode)}`, formatVoiceModeShort(recMode)));
+      }
+      if (forwardedTo) {
+        badges.appendChild(el("span", "pill pill-accent mono", `转接至 ${forwardedTo}`));
+      }
       if (rec.duration_sec !== undefined && rec.duration_sec !== null) {
         badges.appendChild(el("span", "pill pill-accent mono", formatDuration(rec.duration_sec)));
       }
@@ -1398,7 +1659,10 @@
       renderCallsList();
     });
 
-    $("calls-refresh-btn").addEventListener("click", () => loadCalls(true));
+    $("calls-refresh-btn").addEventListener("click", () => {
+      loadVoiceRouting(false);
+      loadCalls(true);
+    });
 
     $("md-close-btn").addEventListener("click", closeMdModal);
     $("md-modal").addEventListener("click", (e) => {
@@ -1446,6 +1710,7 @@
     initTabs();
     initSmsControls();
     initLogControls();
+    initVoiceRoutingControls();
     initCallsAndModalControls();
     updateSmsCounter();
     checkAuthAndBoot();

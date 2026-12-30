@@ -84,6 +84,9 @@ func (r *daemonRuntime) extraStatus(tracker *alert.Tracker, voiceEnabled bool, v
 		"voice_enabled": voiceEnabled,
 	}
 	if voiceMgr != nil {
+		routing := voiceMgr.Routing()
+		out["voice_mode"] = routing.Mode
+		out["forward_to"] = routing.ForwardTo
 		out["active_call"] = voiceMgr.ActiveCallInfo()
 	}
 	if tracker != nil {
@@ -256,7 +259,7 @@ func runOneShot(ctx context.Context, cfg appconfig.Config, flags cliFlags, dispa
 
 	voiceEngine := voiceai.NewEngine(cfg.Voice, logger)
 	voiceMgr := voicecall.NewManager(cfg.Voice, voiceEngine, dispatcher, logger)
-	if cfg.Voice.Enabled {
+	if mode := cfg.Voice.EffectiveMode(); mode == "ai" || mode == "forward_then_ai" {
 		voiceMgr.Prewarm(ctx)
 	}
 
@@ -264,6 +267,12 @@ func runOneShot(ctx context.Context, cfg appconfig.Config, flags cliFlags, dispa
 	if err != nil {
 		return err
 	}
+	voiceMgr.SetDialer(func(dialCtx context.Context, req imsvoice.DialRequest) (*imsvoice.Call, error) {
+		if !client.Registration().Registered {
+			return nil, errors.New("IMS gateway is not registered")
+		}
+		return client.Voice().Dial(dialCtx, req)
+	})
 	defer func() {
 		logger.Info("正在优雅注销 IMS 会话并释放 PC/SC 读卡器...")
 		if closeErr := client.Close(); closeErr != nil {
@@ -305,11 +314,14 @@ func runOneShot(ctx context.Context, cfg appconfig.Config, flags cliFlags, dispa
 			dispatcher,
 			func() *ims.Client { return client },
 			func() map[string]any {
+				routing := voiceMgr.Routing()
 				return map[string]any{
 					"mode":          "one-shot",
 					"daemon_state":  "online",
 					"reader":        rep.SelectedReader,
 					"voice_enabled": cfg.Voice.Enabled,
+					"voice_mode":    routing.Mode,
+					"forward_to":    routing.ForwardTo,
 					"active_call":   voiceMgr.ActiveCallInfo(),
 				}
 			},
@@ -318,6 +330,7 @@ func runOneShot(ctx context.Context, cfg appconfig.Config, flags cliFlags, dispa
 		if err != nil {
 			return err
 		}
+		wireVoiceRouting(ctx, apiServer, flags.configPath, voiceMgr, logger)
 		if err := apiServer.Start(); err != nil {
 			return fmt.Errorf("starting local HTTP API: %w", err)
 		}
@@ -401,7 +414,14 @@ func runDaemon(ctx context.Context, cfg appconfig.Config, flags cliFlags, dispat
 	voiceEngine := voiceai.NewEngine(cfg.Voice, logger)
 	voiceMgr := voicecall.NewManager(cfg.Voice, voiceEngine, dispatcher, logger)
 	defer voiceMgr.Wait()
-	if cfg.Voice.Enabled {
+	voiceMgr.SetDialer(func(dialCtx context.Context, req imsvoice.DialRequest) (*imsvoice.Call, error) {
+		client := rt.currentClient()
+		if client == nil || !client.Registration().Registered {
+			return nil, errors.New("IMS gateway is offline or not registered")
+		}
+		return client.Voice().Dial(dialCtx, req)
+	})
+	if mode := cfg.Voice.EffectiveMode(); mode == "ai" || mode == "forward_then_ai" {
 		voiceMgr.Prewarm(ctx)
 	}
 
@@ -417,6 +437,7 @@ func runDaemon(ctx context.Context, cfg appconfig.Config, flags cliFlags, dispat
 			tracker.ReportFault(ctx, preflight.FaultConfigInvalid, true, "本地 HTTP API 配置无效", err.Error())
 			return haltUntilCancelled(ctx, rt, logger, preflight.FaultConfigInvalid, err.Error())
 		}
+		wireVoiceRouting(ctx, apiServer, flags.configPath, voiceMgr, logger)
 		if err := apiServer.Start(); err != nil {
 			return fmt.Errorf("starting local HTTP API: %w", err)
 		}
@@ -931,6 +952,45 @@ func monitorSession(
 			}
 		}
 	}
+}
+
+func wireVoiceRouting(
+	ctx context.Context,
+	apiServer *httpapi.Server,
+	configPath string,
+	voiceMgr *voicecall.Manager,
+	logger *slog.Logger,
+) {
+	if apiServer == nil || voiceMgr == nil {
+		return
+	}
+	apiServer.SetVoiceRouting(
+		func() appconfig.VoiceRoutingPatch {
+			return voiceMgr.Routing()
+		},
+		func(p appconfig.VoiceRoutingPatch) error {
+			if err := appconfig.ValidateVoiceRoutingPatch(p); err != nil {
+				return err
+			}
+			if err := appconfig.SaveVoiceRouting(configPath, p); err != nil {
+				return err
+			}
+			if err := voiceMgr.UpdateRouting(p); err != nil {
+				return err
+			}
+			if p.Mode == "ai" || p.Mode == "forward_then_ai" {
+				voiceMgr.Prewarm(ctx)
+			}
+			logger.Info("通话路由策略已更新并持久化",
+				"mode", p.Mode,
+				"forward_ring_timeout", p.ForwardRingTimeout,
+				"forward_max_duration", p.ForwardMaxDuration,
+				"forward_record", p.ForwardRecord,
+				"ring_delay", p.RingDelay,
+			)
+			return nil
+		},
+	)
 }
 
 func handleIncomingSMS(ctx context.Context, client *ims.Client, dispatcher *notify.Dispatcher, msg ims.SMS, logger *slog.Logger) {

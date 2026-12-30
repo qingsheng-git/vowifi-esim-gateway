@@ -133,6 +133,11 @@ func (t *MediaTranscoder) FrameSamples() int {
 	return t.frameSamples
 }
 
+// Codec returns the canonical negotiated AudioCodec enum.
+func (t *MediaTranscoder) Codec() imsvoice.AudioCodec {
+	return t.codec
+}
+
 // CodecName returns the canonical negotiated codec name (e.g. "AMR-WB", "AMR", "PCMU").
 func (t *MediaTranscoder) CodecName() string {
 	return string(t.codec)
@@ -147,18 +152,26 @@ func (t *MediaTranscoder) PayloadType() int {
 // DTMF (telephone-event) and Comfort Noise packets are ignored cleanly (nil, false, nil).
 // AMR SID / NoData / SpeechLost frames produce 20 ms frames so audio timelines never drift.
 func (t *MediaTranscoder) DecodeRTP(rawPacket []byte) ([]int16, bool, error) {
+	pcm, _, isAudio, err := t.DecodeRTPWithRaw(rawPacket)
+	return pcm, isAudio, err
+}
+
+// DecodeRTPWithRaw parses a raw RTP packet and returns 16 kHz mono PCM samples.
+// When the negotiated codec is PCMU, it also returns a copy of the raw μ-law payload bytes
+// so same-codec PCMU/PCMU bridges can forward audio losslessly without re-quantization.
+func (t *MediaTranscoder) DecodeRTPWithRaw(rawPacket []byte) ([]int16, []byte, bool, error) {
 	var pkt imsvoice.RTPPacket
 	if err := pkt.UnmarshalBinary(rawPacket); err != nil {
-		return nil, false, fmt.Errorf("decoding RTP header: %w", err)
+		return nil, nil, false, fmt.Errorf("decoding RTP header: %w", err)
 	}
 	if t.dtmfPT >= 0 && pkt.PayloadType == t.dtmfPT {
-		return nil, false, nil
+		return nil, nil, false, nil
 	}
 	if pkt.PayloadType == rtpComfortNoisePayloadType && t.payloadType != rtpComfortNoisePayloadType && t.media.PayloadType != rtpComfortNoisePayloadType {
-		return nil, false, nil
+		return nil, nil, false, nil
 	}
 	if len(pkt.Payload) == 0 {
-		return nil, false, nil
+		return nil, nil, false, nil
 	}
 
 	t.decMu.Lock()
@@ -168,10 +181,10 @@ func (t *MediaTranscoder) DecodeRTP(rawPacket []byte) ([]int16, bool, error) {
 	case imsvoice.CodecAMRWB:
 		payload, err := t.amrCodec.Unmarshal(pkt.Payload)
 		if err != nil {
-			return nil, false, fmt.Errorf("unmarshaling AMR-WB RTP payload: %w", err)
+			return nil, nil, false, fmt.Errorf("unmarshaling AMR-WB RTP payload: %w", err)
 		}
 		if len(payload.Frames) == 0 {
-			return nil, false, nil
+			return nil, nil, false, nil
 		}
 		out := make([]int16, 0, len(payload.Frames)*amrwb.FrameSamples)
 		for _, frame := range payload.Frames {
@@ -193,20 +206,20 @@ func (t *MediaTranscoder) DecodeRTP(rawPacket []byte) ([]int16, bool, error) {
 					Data:    frame.Data,
 				})
 				if err != nil {
-					return nil, false, fmt.Errorf("decoding AMR-WB frame (mode=%d): %w", mode, err)
+					return nil, nil, false, fmt.Errorf("decoding AMR-WB frame (mode=%d): %w", mode, err)
 				}
 				out = append(out, decoded...)
 			}
 		}
-		return out, true, nil
+		return out, nil, true, nil
 
 	case imsvoice.CodecAMR:
 		payload, err := t.amrCodec.Unmarshal(pkt.Payload)
 		if err != nil {
-			return nil, false, fmt.Errorf("unmarshaling AMR-NB RTP payload: %w", err)
+			return nil, nil, false, fmt.Errorf("unmarshaling AMR-NB RTP payload: %w", err)
 		}
 		if len(payload.Frames) == 0 {
-			return nil, false, nil
+			return nil, nil, false, nil
 		}
 		pcm8k := make([]int16, 0, len(payload.Frames)*amrnb.FrameSamples)
 		for _, frame := range payload.Frames {
@@ -221,23 +234,59 @@ func (t *MediaTranscoder) DecodeRTP(rawPacket []byte) ([]int16, bool, error) {
 					Data:    frame.Data,
 				})
 				if err != nil {
-					return nil, false, fmt.Errorf("decoding AMR-NB frame (mode=%d): %w", mode, err)
+					return nil, nil, false, fmt.Errorf("decoding AMR-NB frame (mode=%d): %w", mode, err)
 				}
 				pcm8k = append(pcm8k, decoded...)
 			}
 		}
-		return voiceai.ResamplePCM(pcm8k, amrnb.SampleRate, InternalSampleRate), true, nil
+		return voiceai.ResamplePCM(pcm8k, amrnb.SampleRate, InternalSampleRate), nil, true, nil
 
 	case imsvoice.CodecPCMU:
+		rawCopy := append([]byte(nil), pkt.Payload...)
 		pcm8k := pcmu.AppendDecode(nil, pkt.Payload)
 		if len(pcm8k) == 0 {
-			return nil, false, nil
+			return nil, nil, false, nil
 		}
-		return voiceai.ResamplePCM(pcm8k, pcmu.SampleRate, InternalSampleRate), true, nil
+		return voiceai.ResamplePCM(pcm8k, pcmu.SampleRate, InternalSampleRate), rawCopy, true, nil
 
 	default:
-		return nil, false, fmt.Errorf("unsupported codec %q", t.codec)
+		return nil, nil, false, fmt.Errorf("unsupported codec %q", t.codec)
 	}
+}
+
+// EncodeRawPCMU wraps a raw 20 ms μ-law payload (normalized to 160 bytes with 0xFF μ-law silence
+// padding when nil or short) into an RTP packet with monotonic SequenceNumber, Timestamp, SSRC,
+// and the requested Marker bit. Only valid when the negotiated codec is PCMU.
+func (t *MediaTranscoder) EncodeRawPCMU(raw []byte, marker bool) ([]byte, error) {
+	if t.codec != imsvoice.CodecPCMU {
+		return nil, fmt.Errorf("EncodeRawPCMU requires PCMU codec, got %q", t.codec)
+	}
+
+	payload := make([]byte, t.frameSamples)
+	n := copy(payload, raw)
+	for i := n; i < len(payload); i++ {
+		payload[i] = 0xFF // G.711 μ-law silence
+	}
+
+	t.encMu.Lock()
+	defer t.encMu.Unlock()
+
+	pkt := imsvoice.RTPPacket{
+		PayloadType:    t.payloadType,
+		SequenceNumber: t.seq,
+		Timestamp:      t.timestamp,
+		SSRC:           t.ssrc,
+		Marker:         marker,
+		Payload:        payload,
+	}
+	wire, err := pkt.MarshalBinary()
+	if err != nil {
+		return nil, fmt.Errorf("marshaling raw PCMU RTP packet: %w", err)
+	}
+
+	t.seq++
+	t.timestamp += uint32(t.frameSamples)
+	return wire, nil
 }
 
 // EncodeRTP encodes one 20 ms 16 kHz PCM frame (320 samples; safely zero-padded/truncated if off)

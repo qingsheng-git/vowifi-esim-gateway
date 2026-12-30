@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -53,6 +54,11 @@ type Config struct {
 type VoiceConfig struct {
 	Enabled             bool     `json:"enabled"`
 	AutoAnswer          bool     `json:"auto_answer"`
+	Mode                string   `json:"mode"`                   // "ai" | "forward" | "forward_then_ai" | "notify_only"
+	ForwardTo           string   `json:"forward_to"`             // E.164 target number, e.g. "+15550100199"
+	ForwardRingTimeout  string   `json:"forward_ring_timeout"`   // default "16s" (valid range 5s..30s)
+	ForwardMaxDuration  string   `json:"forward_max_duration"`   // default "10m"
+	ForwardRecord       bool     `json:"forward_record"`         // default true (record stereo WAV during forwarded calls)
 	RingDelay           string   `json:"ring_delay"`             // default "5s"
 	AllowedCallers      []string `json:"allowed_callers"`        // empty = allow all
 	MaxCallDuration     string   `json:"max_call_duration"`      // default "3m"
@@ -75,8 +81,201 @@ type VoiceConfig struct {
 	TTSFallbackSayVoice string   `json:"tts_fallback_say_voice"` // default "Tingting"
 }
 
+// VoiceRoutingPatch represents runtime-editable voice call routing settings.
+type VoiceRoutingPatch struct {
+	Mode               string `json:"mode"`
+	ForwardTo          string `json:"forward_to"`
+	ForwardRingTimeout string `json:"forward_ring_timeout"`
+	ForwardMaxDuration string `json:"forward_max_duration"`
+	ForwardRecord      bool   `json:"forward_record"`
+	RingDelay          string `json:"ring_delay"`
+}
+
+var e164PhoneRegexp = regexp.MustCompile(`^\+[1-9][0-9]{6,14}$`)
+
+// EffectiveMode returns the normalized active voice routing mode, falling back
+// to legacy Enabled/AutoAnswer flags when Mode is empty.
+func (v VoiceConfig) EffectiveMode() string {
+	if m := strings.ToLower(strings.TrimSpace(v.Mode)); m != "" {
+		return m
+	}
+	if !v.Enabled {
+		return "notify_only"
+	}
+	if v.AutoAnswer {
+		return "ai"
+	}
+	return "notify_only"
+}
+
+// ForwardRingTimeoutDuration parses ForwardRingTimeout (default 16s, clamped to 5s..30s).
+func (v VoiceConfig) ForwardRingTimeoutDuration() time.Duration {
+	d := parsePositiveDuration(v.ForwardRingTimeout, 16*time.Second)
+	if d < 5*time.Second {
+		return 5 * time.Second
+	}
+	if d > 30*time.Second {
+		return 30 * time.Second
+	}
+	return d
+}
+
+// ForwardMaxDurationVal parses ForwardMaxDuration (default 10m).
+func (v VoiceConfig) ForwardMaxDurationVal() time.Duration {
+	return parsePositiveDuration(v.ForwardMaxDuration, 10*time.Minute)
+}
+
 func (v VoiceConfig) RingDelayDuration() time.Duration {
-	return parsePositiveDuration(v.RingDelay, 5*time.Second)
+	raw := strings.TrimSpace(v.RingDelay)
+	if raw == "" {
+		return 5 * time.Second
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d < 0 {
+		return 5 * time.Second
+	}
+	return d
+}
+
+// ValidateVoiceRoutingPatch validates a runtime/config voice routing patch.
+func ValidateVoiceRoutingPatch(p VoiceRoutingPatch) error {
+	mode := strings.ToLower(strings.TrimSpace(p.Mode))
+	switch mode {
+	case "ai", "forward", "forward_then_ai", "notify_only":
+	default:
+		return fmt.Errorf("invalid voice mode %q (must be ai, forward, forward_then_ai, or notify_only)", p.Mode)
+	}
+
+	if mode == "forward" || mode == "forward_then_ai" {
+		target := strings.TrimSpace(p.ForwardTo)
+		if !e164PhoneRegexp.MatchString(target) {
+			return fmt.Errorf("invalid forward_to %q (must be E.164 format like +15550100199)", p.ForwardTo)
+		}
+	}
+
+	if raw := strings.TrimSpace(p.ForwardRingTimeout); raw != "" {
+		d, err := time.ParseDuration(raw)
+		if err != nil {
+			return fmt.Errorf("invalid forward_ring_timeout %q: %w", p.ForwardRingTimeout, err)
+		}
+		if d < 5*time.Second || d > 30*time.Second {
+			return fmt.Errorf("forward_ring_timeout %v out of range (must be between 5s and 30s)", d)
+		}
+	}
+
+	if raw := strings.TrimSpace(p.ForwardMaxDuration); raw != "" {
+		d, err := time.ParseDuration(raw)
+		if err != nil {
+			return fmt.Errorf("invalid forward_max_duration %q: %w", p.ForwardMaxDuration, err)
+		}
+		if d < 30*time.Second || d > 60*time.Minute {
+			return fmt.Errorf("forward_max_duration %v out of range (must be between 30s and 60m)", d)
+		}
+	}
+
+	if raw := strings.TrimSpace(p.RingDelay); raw != "" {
+		d, err := time.ParseDuration(raw)
+		if err != nil {
+			return fmt.Errorf("invalid ring_delay %q: %w", p.RingDelay, err)
+		}
+		if d < 0 || d > 30*time.Second {
+			return fmt.Errorf("ring_delay %v out of range (must be between 0s and 30s)", d)
+		}
+	}
+
+	return nil
+}
+
+// SaveVoiceRouting atomically updates only the voice routing keys in configPath,
+// preserving all other keys and file mode 0600.
+func SaveVoiceRouting(configPath string, p VoiceRoutingPatch) error {
+	if err := ValidateVoiceRoutingPatch(p); err != nil {
+		return err
+	}
+	raw, err := os.ReadFile(configPath)
+	if err != nil {
+		return fmt.Errorf("reading config %s: %w", configPath, err)
+	}
+
+	var root map[string]any
+	if err := json.Unmarshal(raw, &root); err != nil {
+		return fmt.Errorf("parsing config %s: %w", configPath, err)
+	}
+	if root == nil {
+		root = make(map[string]any)
+	}
+
+	var voice map[string]any
+	if existing, ok := root["voice"]; ok && existing != nil {
+		m, ok := existing.(map[string]any)
+		if !ok {
+			return fmt.Errorf("config %s: voice field is not a JSON object", configPath)
+		}
+		voice = m
+	} else {
+		voice = make(map[string]any)
+	}
+
+	mode := strings.ToLower(strings.TrimSpace(p.Mode))
+	voice["mode"] = mode
+	voice["forward_to"] = strings.TrimSpace(p.ForwardTo)
+	voice["forward_record"] = p.ForwardRecord
+	if s := strings.TrimSpace(p.ForwardRingTimeout); s != "" {
+		voice["forward_ring_timeout"] = s
+	} else if _, exists := voice["forward_ring_timeout"]; !exists {
+		voice["forward_ring_timeout"] = "16s"
+	}
+	if s := strings.TrimSpace(p.ForwardMaxDuration); s != "" {
+		voice["forward_max_duration"] = s
+	} else if _, exists := voice["forward_max_duration"]; !exists {
+		voice["forward_max_duration"] = "10m"
+	}
+	if s := strings.TrimSpace(p.RingDelay); s != "" {
+		voice["ring_delay"] = s
+	} else if _, exists := voice["ring_delay"]; !exists {
+		voice["ring_delay"] = "5s"
+	}
+	voice["enabled"] = mode != "notify_only"
+	voice["auto_answer"] = mode != "notify_only"
+	root["voice"] = voice
+
+	out, err := json.MarshalIndent(root, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshaling config %s: %w", configPath, err)
+	}
+	out = append(out, '\n')
+
+	dir := filepath.Dir(configPath)
+	tmp, err := os.CreateTemp(dir, ".config-*.tmp")
+	if err != nil {
+		return fmt.Errorf("creating temp config in %s: %w", dir, err)
+	}
+	tmpPath := tmp.Name()
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		cleanup()
+		return fmt.Errorf("chmod temp config %s: %w", tmpPath, err)
+	}
+	if _, err := tmp.Write(out); err != nil {
+		cleanup()
+		return fmt.Errorf("writing temp config %s: %w", tmpPath, err)
+	}
+	if err := tmp.Sync(); err != nil {
+		cleanup()
+		return fmt.Errorf("syncing temp config %s: %w", tmpPath, err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("closing temp config %s: %w", tmpPath, err)
+	}
+	if err := os.Rename(tmpPath, configPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("renaming temp config to %s: %w", configPath, err)
+	}
+	return nil
 }
 
 func (v VoiceConfig) MaxCallDurationVal() time.Duration {
@@ -173,6 +372,11 @@ func Default() Config {
 		Voice: VoiceConfig{
 			Enabled:             false,
 			AutoAnswer:          true,
+			Mode:                "ai",
+			ForwardTo:           "",
+			ForwardRingTimeout:  "16s",
+			ForwardMaxDuration:  "10m",
+			ForwardRecord:       true,
 			RingDelay:           "5s",
 			AllowedCallers:      []string{},
 			MaxCallDuration:     "3m",
@@ -240,6 +444,10 @@ func Load(path string) (Config, error) {
 	cfg.Alerts.ReaderPollInterval = strings.TrimSpace(cfg.Alerts.ReaderPollInterval)
 
 	defVoice := Default().Voice
+	cfg.Voice.Mode = strings.ToLower(strings.TrimSpace(cfg.Voice.Mode))
+	cfg.Voice.ForwardTo = strings.TrimSpace(cfg.Voice.ForwardTo)
+	cfg.Voice.ForwardRingTimeout = strings.TrimSpace(cfg.Voice.ForwardRingTimeout)
+	cfg.Voice.ForwardMaxDuration = strings.TrimSpace(cfg.Voice.ForwardMaxDuration)
 	cfg.Voice.RingDelay = strings.TrimSpace(cfg.Voice.RingDelay)
 	cfg.Voice.MaxCallDuration = strings.TrimSpace(cfg.Voice.MaxCallDuration)
 	cfg.Voice.SilenceHangup = strings.TrimSpace(cfg.Voice.SilenceHangup)

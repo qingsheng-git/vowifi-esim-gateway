@@ -31,20 +31,23 @@ const (
 )
 
 type Server struct {
-	cfg             appconfig.Config
-	dispatcher      *notify.Dispatcher
-	clientFn        func() *ims.Client
-	extraStatusFn   func() map[string]any
-	logger          *slog.Logger
-	httpServer      *http.Server
-	webAssets       fs.FS
-	expectedToken   string
-	expectedSession string
-	loginLimiter    *loginRateLimiter
-	logPollInterval time.Duration
-	ssePingInterval time.Duration
-	shutdownCh      chan struct{}
-	shutdownOnce    sync.Once
+	cfg                appconfig.Config
+	dispatcher         *notify.Dispatcher
+	clientFn           func() *ims.Client
+	extraStatusFn      func() map[string]any
+	voiceRoutingMu     sync.RWMutex
+	getVoiceRouting    func() appconfig.VoiceRoutingPatch
+	updateVoiceRouting func(appconfig.VoiceRoutingPatch) error
+	logger             *slog.Logger
+	httpServer         *http.Server
+	webAssets          fs.FS
+	expectedToken      string
+	expectedSession    string
+	loginLimiter       *loginRateLimiter
+	logPollInterval    time.Duration
+	ssePingInterval    time.Duration
+	shutdownCh         chan struct{}
+	shutdownOnce       sync.Once
 }
 
 func New(
@@ -113,6 +116,8 @@ func New(
 	mux.HandleFunc("GET /api/calls", s.authMiddleware(s.handleCalls))
 	mux.HandleFunc("GET /api/calls/{base}/audio", s.authMiddleware(s.handleCallAudio))
 	mux.HandleFunc("GET /api/calls/{base}/md", s.authMiddleware(s.handleCallMarkdown))
+	mux.HandleFunc("GET /api/voice/routing", s.authMiddleware(s.handleGetVoiceRouting))
+	mux.HandleFunc("PUT /api/voice/routing", s.authMiddleware(s.handlePutVoiceRouting))
 	mux.HandleFunc("GET /api/logs", s.authMiddleware(s.handleLogs))
 	mux.HandleFunc("GET /api/logs/stream", s.authMiddleware(s.handleLogsStream))
 
@@ -123,6 +128,17 @@ func New(
 		WriteTimeout:      0, // Keep 0 so long-lived SSE streams (/api/logs/stream) are not terminated.
 	}
 	return s, nil
+}
+
+// SetVoiceRouting configures callbacks used by GET/PUT /api/voice/routing.
+func (s *Server) SetVoiceRouting(
+	getFn func() appconfig.VoiceRoutingPatch,
+	updateFn func(appconfig.VoiceRoutingPatch) error,
+) {
+	s.voiceRoutingMu.Lock()
+	s.getVoiceRouting = getFn
+	s.updateVoiceRouting = updateFn
+	s.voiceRoutingMu.Unlock()
 }
 
 func (s *Server) Start() error {

@@ -12,12 +12,16 @@
 - **零 `root` 纯用户态 VoWiFi 协议栈**：基于 [`damonto/ims-go`](https://github.com/damonto/ims-go)（gVisor `netstack` 用户态网络栈 + `purego` 直接调用 macOS 原生 `PCSC.framework`），不创建 `utun` 虚拟网卡、不修改宿主机路由表、不占用 `UDP 500` 特权端口。
 - **SMS 收发与多通道转发**：收到短信先以 `0600` 权限落盘至 `data/messages.jsonl`，再通过本地 `imsg` 自动推送至 iMessage（若 `Messages.app` 未运行会自动静默拉起并重试），并支持可选 HTTP Webhook（如 Home Assistant）二次推送。
 - **PC/SC 硬件看门狗与防刷屏告警**：常驻监督循环内置零 APDU 卡在位巡检、断线宽限期（`disconnect_grace`）、告警状态持久化去重与恢复通知；检测到 SIM PIN 锁或运营商鉴权拒绝时自动进入**安全停机**，绝不循环重试锁卡或撞库。
-- **AI 语音自动接听与双声道录音（可选）**：
-  - 来电即时推送 iMessage 提醒，响铃等待 `ring_delay`（默认 `5s`）后自动接听（支持 `allowed_callers` 白名单与主叫提前挂断取消）。
-  - 纯 Go RTP 音频编解码（`AMR-WB` / `AMR-NB` / `PCMU`）与 20 ms 节拍全双工流式发送，支持回声门控与静音超时/最长通话额度保护。
-  - **ASR**：DeepSeek ASR 优先 + 本地 `whisper-cli` 自动降级；**LLM**：DeepSeek Flash 低延迟对话回复与挂断摘要；**TTS**：本地 HTTP TTS 服务（含短语磁盘预热缓存）+ macOS `say` / `afconvert` 自动降级。
-  - 自动生成 16 kHz / 16-bit **双声道 WAV 录音**（左声道主叫、右声道 AI 助理）以及结构化 `.json` / `.md` 对话纪要，挂断后通过 iMessage 推送摘要。
-- **单二进制内置局域网 Web 控制台**：零外部 CDN 依赖，适配桌面与移动端 Safari，支持实时网关状态、收发短信（含验证码一键复制）、通话记录与双声道 WAV 在线拖动回放（HTTP `Range`）、以及基于 SSE 的实时日志流。
+- **呼叫转移（双腿 RTP 桥接）与 AI 语音代接（可选）**：
+  - 支持 4 种通话路由模式，可在 Web 控制台一键热切换并持久化至 `config.json`：
+    - `forward_then_ai`（先转人工，无人接听转 AI 代接）：保持来电处于 `180 Ringing`，并行外呼目标号码；若目标号码在 `forward_ring_timeout`（推荐 `12s`–`18s`，避免运营商语音信箱抢接）内接通则实时桥接通话，若超时/拒接/失败则无缝切换至 AI 自动代接。
+    - `forward`（仅呼叫转移 / 纯人工转接）：来电直接双腿外呼桥接至目标号码，超时或未接不进入 AI 代接。
+    - `ai`（仅 AI 自动代接）：响铃等待 `ring_delay`（默认 `5s`）后自动接听（支持 `allowed_callers` 白名单与主叫提前挂断取消）。
+    - `notify_only`（仅通知，不接听）：仅推送来电提醒，不外呼也不自动接听。
+  - **VoWiFi 双腿 RTP 实时桥接**：通过同一 VoWiFi IMS 线路呼出第二条通话腿并执行纯 Go 16 kHz 跨编解码器转码（兼容 `AMR-WB` / `AMR-NB` / `PCMU` 混配），支持转接至运营商套餐包含的国际长途号码（如 `+86` 等 E.164 号码）；内置防自环回拨保护（anti-loop，主叫命中目标号码或本机号码时拒绝循环转接）以及可选的双向立体声 WAV 录音（左声道主叫、右声道被叫）。
+  - **AI 语音管线**：**ASR**：DeepSeek ASR 优先 + 本地 `whisper-cli` 自动降级；**LLM**：DeepSeek Flash 低延迟对话回复与挂断摘要；**TTS**：本地 HTTP TTS 服务（含短语磁盘预热缓存）+ macOS `say` / `afconvert` 自动降级。
+  - 自动生成 16 kHz / 16-bit **双声道 WAV 录音**以及结构化 `.json` / `.md` 通话纪要（含路由模式与转接目标），挂断后通过 iMessage 推送摘要。
+- **单二进制内置局域网 Web 控制台**：零外部 CDN 依赖，适配桌面与移动端 Safari，支持实时网关状态与当前通话路由模式展示、收发短信（含验证码一键复制）、呼叫转移策略实时热切换、通话记录与双声道 WAV 在线拖动回放（HTTP `Range`）、以及基于 SSE 的实时日志流。
 
 ---
 
@@ -184,28 +188,61 @@ rm -f ~/Library/LaunchAgents/local.esim.smsd.plist
 | `GET /`、`/style.css`、`/app.js` | 否 | 内嵌 Web 控制台静态资源（不含业务数据） |
 | `GET /api/auth/check` | 否 | 查询鉴权开关与当前登录态 |
 | `POST /api/login` / `POST /api/logout` | 否 | 口令登录（签发 `esim_session` Cookie）与退出登录 |
-| `GET /status` | 是 | 查询 IMS 注册状态、号码、读卡器、隧道 IP、语音状态与告警快照 |
+| `GET /status` | 是 | 查询 IMS 注册状态、号码、读卡器、隧道 IP、语音路由模式（`voice_mode` / `forward_to`）与告警快照 |
 | `POST /sms/send` | 是 | 发送短信（JSON `{"to":"+1...","text":"..."}`） |
 | `GET /api/messages` | 是 | 查询历史短信（支持 `limit` / `direction=all\|in\|out` / `q` 搜索，倒序） |
-| `GET /api/calls` | 是 | 查询来电与 AI 语音代接记录（倒序） |
+| `GET /api/calls` | 是 | 查询来电、呼叫转移与 AI 语音代接记录（倒序） |
 | `GET /api/calls/{base}/audio` | 是 | 流式播放/下载双声道 WAV 录音（支持 HTTP `Range`） |
 | `GET /api/calls/{base}/md` | 是 | 读取单通电话 Markdown 对话纪要 |
+| `GET /api/voice/routing` | 是 | 查询当前通话路由与呼叫转移配置（`mode`、`forward_to`、`forward_ring_timeout` 等） |
+| `PUT /api/voice/routing` | 是 | 校验并热更新通话路由配置，立即生效并原子持久化至 `config.json`（保持 `0600` 权限） |
 | `GET /api/logs` | 是 | 读取尾部运行日志（支持 `lines` / `level` / `q` 过滤） |
 | `GET /api/logs/stream` | 是 | SSE 实时日志流（`text/event-stream`） |
 
 > 当网关处于重连或安全停机状态时，`GET /status` 仍返回 HTTP `200`（附带 `daemon_state` 与 `alert` 详情），而 `POST /sms/send` 会返回 HTTP `503 Service Unavailable`。
 
+示例：通过 API 查询与切换呼叫转移策略：
+
+```bash
+TOKEN="YOUR_HTTP_API_TOKEN"
+
+# 查询当前通话路由配置
+curl -sS -H "Authorization: Bearer ${TOKEN}" http://127.0.0.1:18081/api/voice/routing
+
+# 切换为「先转人工，16 秒未接转 AI 代接」（支持套餐含国际长途的 +86 / +1 等 E.164 号码）
+curl -sS -X PUT http://127.0.0.1:18081/api/voice/routing \
+  -H "Authorization: Bearer ${TOKEN}" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "mode": "forward_then_ai",
+    "forward_to": "+15550100199",
+    "forward_ring_timeout": "16s",
+    "forward_max_duration": "10m",
+    "forward_record": true,
+    "ring_delay": "5s"
+  }'
+```
+
 ---
 
-## AI 语音代接与故障告警配置
+## 呼叫转移、AI 语音代接与故障告警配置
 
 ### `voice` 配置说明
 
-在 `config.json` 中将 `voice.enabled` 设为 `true` 即可启用 AI 自动接听。关键配置项：
+在 `config.json` 中将 `voice.enabled` 设为 `true` 即可启用语音路由与 AI 代接。关键配置项：
 
-- `ring_delay`（默认 `5s`）：响铃等待时长；期间主叫挂断会自动取消接听并记录未接来电。
-- `allowed_callers`：为空 `[]` 时允许接听所有来电；填入号码列表时仅白名单来电自动接听（支持 E.164 与 10 位后缀匹配）。
-- `max_call_duration`（默认 `3m`）与 `silence_hangup`（默认 `25s`）：语音额度保护，超时自动播报结束语并挂断。
+- `mode`：通话路由模式，支持以下 4 种取值（也可通过 Web 控制台或 `PUT /api/voice/routing` 实时热切换）：
+  - `forward_then_ai`：先通过 VoWiFi 外呼转接至 `forward_to`（期间保持来电 `180 Ringing`，主叫提前挂断会立刻取消外呼），若在 `forward_ring_timeout` 内无人接听、被拒接或外呼失败，则立即切入 AI 自动代接。
+  - `forward`：仅呼叫转移（纯人工转接），接通后进行双腿 RTP 双向桥接，未接通时不切入 AI。
+  - `ai`：仅 AI 自动代接（向后兼容旧配置 `auto_answer: true`）。
+  - `notify_only`：仅推送来电通知，不接听也不转接。
+- `forward_to`：呼叫转移目标号码，必须为标准 E.164 格式（如 `+86...` 或 `+1...`）。内置防自环保护（anti-loop）：若主叫号码与 `forward_to` 或本机 MSISDN 相同，则自动跳过转接以防循环呼叫。
+- `forward_ring_timeout`（默认 `16s`）：外呼转接响铃超时时长，建议设为 `12s`–`18s` 以避免被叫运营商语音信箱抢先接听。
+- `forward_max_duration`（默认 `10m`）：双腿转接通话的最大持续时长保护。
+- `forward_record`（默认 `true`）：是否为转接通话录制 16 kHz 双向立体声 WAV（左声道主叫、右声道被叫）。
+- `ring_delay`（默认 `5s`）：`ai` 模式的响铃等待时长；期间主叫挂断会自动取消接听并记录未接来电。
+- `allowed_callers`：为空 `[]` 时允许处理所有来电；填入号码列表时仅对白名单来电执行转接或自动接听（支持 E.164 与 10 位后缀匹配）。
+- `max_call_duration`（默认 `3m`）与 `silence_hangup`（默认 `25s`）：AI 对话时长与静音保护，超时自动播报结束语并挂断。
 - `deepseek_key_file`：存放 DeepSeek API Key 的本地文件路径（建议 `0600` 权限）；若未配置或网络异常，ASR 自动降级至 `whisper_bin` + `whisper_model`。
 - `tts_url`：本地 HTTP TTS 接口地址（默认 `http://127.0.0.1:18766/tts`）；若不可用自动降级为 macOS `say`（`tts_fallback_say_voice`）+ `afconvert`。
 - 录音与纪要以 `0600` 权限保存在 `record_dir`（默认 `data/calls/`）：`<timestamp>_<callID>.wav`（双声道）、`.json`、`.md` 以及 `calls.jsonl`。

@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"esim-smsd/internal/appconfig"
 	"esim-smsd/internal/notify"
 	"esim-smsd/internal/voiceai"
 )
@@ -475,6 +476,83 @@ func (s *Server) handleCallMarkdown(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "private, no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	http.ServeContent(w, r, base+".md", info.ModTime(), f)
+}
+
+func (s *Server) handleGetVoiceRouting(w http.ResponseWriter, _ *http.Request) {
+	s.voiceRoutingMu.RLock()
+	getFn := s.getVoiceRouting
+	s.voiceRoutingMu.RUnlock()
+
+	if getFn == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"ok":    false,
+			"error": "voice routing controller is not configured",
+		})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"routing": getFn(),
+	})
+}
+
+func (s *Server) handlePutVoiceRouting(w http.ResponseWriter, r *http.Request) {
+	s.voiceRoutingMu.RLock()
+	getFn := s.getVoiceRouting
+	updateFn := s.updateVoiceRouting
+	s.voiceRoutingMu.RUnlock()
+
+	if updateFn == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"ok":    false,
+			"error": "voice routing controller is not configured",
+		})
+		return
+	}
+
+	var patch appconfig.VoiceRoutingPatch
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&patch); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"ok":    false,
+			"error": fmt.Sprintf("invalid request body: %v", err),
+		})
+		return
+	}
+
+	patch.Mode = strings.TrimSpace(patch.Mode)
+	patch.ForwardTo = strings.TrimSpace(patch.ForwardTo)
+	patch.ForwardRingTimeout = strings.TrimSpace(patch.ForwardRingTimeout)
+	patch.ForwardMaxDuration = strings.TrimSpace(patch.ForwardMaxDuration)
+	patch.RingDelay = strings.TrimSpace(patch.RingDelay)
+
+	if err := appconfig.ValidateVoiceRoutingPatch(patch); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"ok":    false,
+			"error": err.Error(),
+		})
+		return
+	}
+
+	if err := updateFn(patch); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{
+			"ok":    false,
+			"error": err.Error(),
+		})
+		return
+	}
+
+	updated := patch
+	if getFn != nil {
+		updated = getFn()
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"routing": updated,
+	})
 }
 
 type logLine struct {
